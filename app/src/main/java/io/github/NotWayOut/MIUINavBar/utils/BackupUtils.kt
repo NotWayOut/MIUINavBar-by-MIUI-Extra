@@ -86,6 +86,28 @@ object BackupUtils {
         }
     }
 
+    /** 从备份 content 对象中筛出本模块可识别的键值对（纯函数，便于单元测试） */
+    internal fun filterRecognizedKeys(content: JSONObject): Map<String, Any> {
+        val result = mutableMapOf<String, Any>()
+        val keys = content.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            if (key !in backupKeys) continue
+            when (val value = content.get(key)) {
+                is Boolean -> result[key] = value
+                is Int -> result[key] = value
+                is Long -> result[key] = value
+                is Double -> result[key] = value.toFloat()
+                is Float -> result[key] = value
+                is String -> result[key] = value
+                is JSONArray -> result[key] = buildSet {
+                    for (j in 0 until value.length()) add(value.getString(j))
+                }
+            }
+        }
+        return result
+    }
+
     /** @return true 表示恢复成功 */
     fun handleReadDocument(context: Context, prefs: SharedPreferences, uri: Uri): Boolean {
         // 按文件后缀过滤，只接受 .json 配置文件
@@ -114,22 +136,14 @@ object BackupUtils {
                 val jsonObj = jsonArray.getJSONObject(i)
                 if (jsonObj.optString("name") != PREFS_GROUP) continue
                 val content = jsonObj.optJSONObject("content") ?: continue
-                val keys = content.keys()
-                while (keys.hasNext()) {
-                    val key = keys.next()
-                    if (key !in backupKeys) continue
-                    when (val value = content.get(key)) {
+                for ((key, value) in filterRecognizedKeys(content)) {
+                    when (value) {
                         is Boolean -> editor.putBoolean(key, value)
                         is Int -> editor.putInt(key, value)
                         is Long -> editor.putLong(key, value)
-                        is Double -> editor.putFloat(key, value.toFloat())
                         is Float -> editor.putFloat(key, value)
                         is String -> editor.putString(key, value)
-                        is JSONArray -> {
-                            val set = mutableSetOf<String>()
-                            for (j in 0 until value.length()) set.add(value.getString(j))
-                            editor.putStringSet(key, set)
-                        }
+                        is Set<*> -> @Suppress("UNCHECKED_CAST") editor.putStringSet(key, value as Set<String>)
                     }
                     restored++
                 }

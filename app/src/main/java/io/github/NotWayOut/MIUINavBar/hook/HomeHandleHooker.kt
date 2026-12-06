@@ -84,7 +84,6 @@ class HomeHandleHooker(
     private lateinit var mHomeHandle: View
 
     private var mHomeHandleId = -1
-    private var barHeight = 0
     private var origBarHeight = 0
     private var useMiBlur = false
     private var mLightColor = -1
@@ -444,10 +443,16 @@ class HomeHandleHooker(
 
     private fun onInputEvent(inputEvent: InputEvent) {
         if (inputEvent !is MotionEvent) return
-        // 拷贝事件到本地 runnable 执行以避免竞态
-        val motionEvent = MotionEvent.obtain(inputEvent)
+        // 高频路径：只处理 DOWN/UP，MOVE 等直接丢弃，不做对象拷贝与主线程入队。
+        // actionMasked/y 在回调线程内同步读取（回调返回前事件对象有效），
+        // 此后系统会回收原始事件，因此只把标量值带到主线程。
+        val action = inputEvent.actionMasked
+        if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_UP) return
+        if (action == MotionEvent.ACTION_UP && !motionTriggered) return
+        val y = inputEvent.y
+
         mHandler?.post {
-            if (motionEvent.actionMasked == MotionEvent.ACTION_DOWN
+            if (action == MotionEvent.ACTION_DOWN
                 && (mHomeHandle.alpha == 0f || mHomeHandle.scaleX <= 0f || mHomeHandle.scaleY <= 0f
                         || (mHomeHandle.windowVisibility != View.VISIBLE))
             ) {
@@ -457,17 +462,15 @@ class HomeHandleHooker(
 
             val screenRealHeight = getScreenRealHeight(mContext!!)
             val screenHeight = getScreenHeight(mContext!!)
-            // onInputEvent 在 mHandler post 中执行，原始 motionEvent 已被回收，
-            // 因此使用拷贝的事件并由我们自行回收
             val isNavigationBarArea: Boolean =
                 if (!isAboveU && screenRealHeight - screenHeight > 1) {
-                    motionEvent.y > screenHeight
+                    y > screenHeight
                 } else {
                     // U 以上：真实高度 - 原始导航栏高度更准确
-                    motionEvent.y > screenRealHeight - origBarHeight
+                    y > screenRealHeight - origBarHeight
                 }
 
-            if (isNavigationBarArea && motionEvent.actionMasked == MotionEvent.ACTION_DOWN) {
+            if (isNavigationBarArea && action == MotionEvent.ACTION_DOWN) {
                 if (!mIsInHome || mHomeHandle.alpha != 0f) {
                     opacityHomeHandle(HomeHandleState.PRESSED)
                     animateHomeHandleXYToNormal(HomeHandleState.PRESSED)
@@ -475,14 +478,13 @@ class HomeHandleHooker(
                 motionTriggered = true
             }
 
-            if (motionEvent.actionMasked == MotionEvent.ACTION_UP && motionTriggered) {
+            if (action == MotionEvent.ACTION_UP && motionTriggered) {
                 val eventType = if (!mIsInHome) HomeHandleState.NORMAL else HomeHandleState.HOME
                 opacityHomeHandle(eventType)
                 animateHomeHandleXYToNormal(eventType)
                 motionTriggered = false
             }
-            motionEvent.recycle()
-        } ?: motionEvent.recycle()
+        }
     }
 
     private fun onUserPresent() {
@@ -646,9 +648,6 @@ class HomeHandleHooker(
                         Insets.of(inset.left, result.height, inset.right, 0)
                     }
                 }
-                if (orientationFor == 0) {
-                    barHeight = result.height
-                }
 
                 // 应用 Inset
                 if (!isAboveU) {
@@ -659,13 +658,6 @@ class HomeHandleHooker(
                         .invoke(insetsProviderOverride, inset)
                     setFieldValue(result, "providedInsets", insetsProviderArr)
                 }
-                module.log(
-                    Log.INFO,
-                    MainHook.TAG,
-                    "screenHeight is ${getScreenHeight(mContext!!)}, realScreenHeight is ${
-                        getScreenRealHeight(mContext!!)
-                    }, origBarHeight $origBarHeight, currentBarHeight $barHeight"
-                )
                 result
             }
 
@@ -768,29 +760,37 @@ class HomeHandleHooker(
 
     /* ---------------------------------- 反射辅助 ---------------------------------- */
 
-    private fun findFieldCompat(clazz: Class<*>, name: String): Field {
-        var c: Class<*>? = clazz
-        while (c != null) {
-            try {
-                return c.getDeclaredField(name).apply { isAccessible = true }
-            } catch (_: NoSuchFieldException) {
-                c = c.superclass
-            }
-        }
-        throw NoSuchFieldException("${clazz.name}#$name")
-    }
+    // 反射查找结果缓存：Field/Method 解析（层级遍历 + 访问检查）开销在 setDarkIntensity、
+    // insets 处理等中频路径上不可忽略，同一进程内类加载器不变，缓存安全。
+    private val fieldCache = java.util.concurrent.ConcurrentHashMap<Pair<Class<*>, String>, Field>()
+    private val methodCache =
+        java.util.concurrent.ConcurrentHashMap<Triple<Class<*>, String, List<Class<*>>>, java.lang.reflect.Method>()
 
-    private fun findMethodCompat(clazz: Class<*>, name: String, vararg parameterTypes: Class<*>): java.lang.reflect.Method {
-        var c: Class<*>? = clazz
-        while (c != null) {
-            try {
-                return c.getDeclaredMethod(name, *parameterTypes).apply { isAccessible = true }
-            } catch (_: NoSuchMethodException) {
-                c = c.superclass
+    private fun findFieldCompat(clazz: Class<*>, name: String): Field =
+        fieldCache.getOrPut(clazz to name) {
+            var c: Class<*>? = clazz
+            while (c != null) {
+                try {
+                    return@getOrPut c.getDeclaredField(name).apply { isAccessible = true }
+                } catch (_: NoSuchFieldException) {
+                    c = c.superclass
+                }
             }
+            throw NoSuchFieldException("${clazz.name}#$name")
         }
-        throw NoSuchMethodException("${clazz.name}#$name")
-    }
+
+    private fun findMethodCompat(clazz: Class<*>, name: String, vararg parameterTypes: Class<*>): java.lang.reflect.Method =
+        methodCache.getOrPut(Triple(clazz, name, parameterTypes.toList())) {
+            var c: Class<*>? = clazz
+            while (c != null) {
+                try {
+                    return@getOrPut c.getDeclaredMethod(name, *parameterTypes).apply { isAccessible = true }
+                } catch (_: NoSuchMethodException) {
+                    c = c.superclass
+                }
+            }
+            throw NoSuchMethodException("${clazz.name}#$name")
+        }
 
     private fun getFieldValue(obj: Any, name: String): Any? =
         findFieldCompat(obj.javaClass, name).get(obj)

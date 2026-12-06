@@ -110,4 +110,6 @@ dependencies {
     implementation(libs.miuix.preference)
     implementation(libs.miuix.icons)
     implementation(libs.navigationevent.compose)
+    testImplementation(libs.junit)
+    testImplementation(libs.org.json)
 }

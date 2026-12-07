@@ -1,5 +1,6 @@
 package io.github.NotWayOut.MIUINavBar.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -37,7 +38,7 @@ fun HomeHandleScreen(
         mutableStateOf(prefs.getBoolean(KEY_HOME_HANDLE_ANIM, false))
     }
     var followEnabled by remember(prefs, version) {
-        mutableStateOf(prefs.getBoolean(KEY_HOME_HANDLE_FOLLOW_MOVE, true))
+        mutableStateOf(prefs.getBoolean(KEY_HOME_HANDLE_FOLLOW_MOVE, false))
     }
     var showRestartDialog by remember { mutableStateOf(false) }
 
@@ -68,6 +69,7 @@ fun HomeHandleScreen(
                     key = KEY_HOME_HANDLE_NO_SPACE,
                     title = stringResource(R.string.chen_home_handle_no_space_title),
                     summary = stringResource(R.string.chen_home_handle_no_space_summary),
+                    defaultValue = true,
                     onCheckedChange = { immersiveEnabled = it },
                 )
             }
@@ -97,17 +99,19 @@ fun HomeHandleScreen(
                     key = KEY_HOME_HANDLE_FOLLOW_MOVE,
                     title = stringResource(R.string.chen_home_handle_follow_move_title),
                     summary = stringResource(R.string.chen_home_handle_follow_move_summary),
-                    defaultValue = true,
+                    defaultValue = false,
                     enabled = immersiveEnabled && masterEnabled,
                     onCheckedChange = { followEnabled = it },
                 )
-                SwitchRow(
-                    key = KEY_HOME_HANDLE_ANIM_TURBO_MODE,
-                    title = stringResource(R.string.chen_home_handle_anim_turbo_mode_title),
-                    summary = stringResource(R.string.chen_home_handle_anim_turbo_mode_summary),
-                    defaultValue = false,
-                    enabled = immersiveEnabled && masterEnabled && followEnabled,
-                )
+                AnimatedVisibility(visible = followEnabled) {
+                    SwitchRow(
+                        key = KEY_HOME_HANDLE_ANIM_TURBO_MODE,
+                        title = stringResource(R.string.chen_home_handle_anim_turbo_mode_title),
+                        summary = stringResource(R.string.chen_home_handle_anim_turbo_mode_summary),
+                        defaultValue = false,
+                        enabled = immersiveEnabled && masterEnabled,
+                    )
+                }
             }
         }
         // 模块操作

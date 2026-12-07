@@ -109,6 +109,19 @@ class HomeHandleHooker(
     @Volatile
     private var boostModeEnabled = false
 
+    /**
+     * 增强模式下小白条绘制区底边距屏幕物理底边的目标值（px）。
+     *
+     * 注意：这不是当年的 -15 平移量——自然状态下绘制区底边距屏幕底约 7px
+     *（PILL_BOTTOM_INSET_PX），-15 平移后的实际底边距为 7 + 15 = 22px
+     *（像素扫描实测中心距底 27px 与此吻合），用户认可的「有一点抬高但是不多」即此状态。
+     * 15/17 这类值是把平移量误当底边距，会比当年偏低 5~7px。
+     */
+    private val BOOST_BOTTOM_MARGIN_PX = 22f
+
+    /** 绘制区底边距 NavigationHandle View 底部的实测固定值（px，背景不可读时使用） */
+    private val PILL_BOTTOM_INSET_PX = 7f
+
     /** 跟手位移的 Y 基准偏移：取当前状态的目标 offsetY（同 MIUI Extra） */
     private var yOffset = 0f
 
@@ -190,13 +203,15 @@ class HomeHandleHooker(
 
             useMiBlur = prefs.getBoolean(KEY_HOME_HANDLE_BLUR_EFFECT, false)
             forceAlphaAtHome = prefs.getBoolean(KEY_HOME_HANDLE_FORCE_ALPHA_AT_HOME, false)
-            noSpace = prefs.getBoolean(KEY_HOME_HANDLE_NO_SPACE, false)
+            noSpace = prefs.getBoolean(KEY_HOME_HANDLE_NO_SPACE, true)
             animEnabled = prefs.getBoolean(KEY_HOME_HANDLE_ANIM, false)
-            // 动画增强 / 跟手位移都是「小白条动画」的子功能
-            boostModeEnabled = animEnabled && prefs.getBoolean(KEY_HOME_HANDLE_ANIM_TURBO_MODE, false)
 
             val followWasEnabled = followMoveEnabled
-            followMoveEnabled = animEnabled && prefs.getBoolean(KEY_HOME_HANDLE_FOLLOW_MOVE, true)
+            followMoveEnabled = animEnabled && prefs.getBoolean(KEY_HOME_HANDLE_FOLLOW_MOVE, false)
+            // 动画增强是跟手位移的子功能：跟手关闭时整个增强逻辑（窗口、insets、
+            // 位置补偿、触发区、拖动范围）全部失效
+            boostModeEnabled = followMoveEnabled &&
+                prefs.getBoolean(KEY_HOME_HANDLE_ANIM_TURBO_MODE, false)
             // 关闭跟手位移时立即结束可能残留的拖动会话并回弹归位
             if (followWasEnabled && !followMoveEnabled) {
                 motionTriggered = false
@@ -323,9 +338,53 @@ class HomeHandleHooker(
         animateHomeHandleY(setting.xyAnimDuration, yOffset)
     }
 
-    /** 增强模式下把小白条从栏底上移（实测本机上移 15px 脱离栏底） */
-    private fun boostBaseY(): Float =
-        if (boostModeEnabled && orientation == 0) -15f else 0f
+    /** 当前状态（桌面/非桌面）的静止 Y 偏移配置值 */
+    private fun restOffsetForCurrentState(): Float =
+        if (mIsInHome && this::onHomeSettings.isInitialized) {
+            onHomeSettings.offsetY
+        } else if (this::normalSettings.isInitialized) {
+            normalSettings.offsetY
+        } else {
+            0f
+        }
+
+    /**
+     * 增强模式下小白条静止位置：使其**实际绘制区域**的底边恒定距屏幕物理底边
+     * [BOOST_BOTTOM_MARGIN_PX]px，与导航栏窗口高度无关（窗口加高只扩展显示/活动空间）。
+     *
+     * translationY = screenHeight - bottomMargin - handleTopOnScreen - handleBottomInView
+     *
+     * 为保证幂等（避免当前 translationY 重复叠加），handleTopOnScreen 使用**布局位置**
+     *（getLocationOnScreen 减去当前 translationY）。横屏不参与（返回 0）。
+     */
+    private fun boostBaseY(): Float {
+        if (!boostModeEnabled || orientation != 0) return 0f
+        if (!::mHomeHandle.isInitialized || mHomeHandle.height <= 0) return 0f
+        val ctx = mContext ?: return 0f
+        val screenHeight = getScreenRealHeight(ctx)
+        if (screenHeight <= 0) return 0f
+        val loc = IntArray(2)
+        mHomeHandle.getLocationOnScreen(loc)
+        val layoutTopOnScreen = loc[1] - mHomeHandle.translationY
+        val handleBottomInView = pillBottomInView()
+        return screenHeight - BOOST_BOTTOM_MARGIN_PX - layoutTopOnScreen - handleBottomInView
+    }
+
+    /**
+     * 小白条绘制区域底边相对 NavigationHandle View 顶部的距离。
+     *
+     * 优先读取背景 Drawable 的实际 bounds（部分 ROM 会把绘制区作为 inset 背景）；
+     * 不可读时退回实测值：绘制区底边距 View 底部约 [PILL_BOTTOM_INSET_PX]px
+     *（1440×3200/560dpi 设备实测），该值不随窗口高度变化。
+     */
+    private fun pillBottomInView(): Float {
+        val bg = mHomeHandle.background
+        val bounds = bg?.bounds
+        if (bounds != null && bounds.height() in 1 until mHomeHandle.height) {
+            return bounds.bottom.toFloat()
+        }
+        return mHomeHandle.height - PILL_BOTTOM_INSET_PX
+    }
 
     private fun opacityTo(to: Float, duration: Long) {
         if (!this::alphaAnimator.isInitialized) {
@@ -528,15 +587,9 @@ class HomeHandleHooker(
 
             val screenRealHeight = getScreenRealHeight(mContext!!)
             val screenHeight = getScreenHeight(mContext!!)
-            // 增强模式下窗口高度为原始的 ×2，多出的那一段也应算作可触发区域，
-            // 否则在加高区域触摸不会播放按下动画 / 开始跟手；
-            // 加高部分只取 80% 参与判定，避免触发范围偏大（可在 0.5~1.0 间微调）
-            val triggerHeight =
-                if (boostModeEnabled && orientation == 0 && barHeight > origBarHeight) {
-                    origBarHeight + (barHeight - origBarHeight) * 0.5f
-                } else {
-                    origBarHeight.toFloat()
-                }
+            // 触发区：统一为 1.5×原始栏高——修改导航栏窗口高度不影响
+            // 切换到多任务界面的触发范围，故增强与非增强保持一致
+            val triggerHeight = origBarHeight * 1.5f
             val isNavigationBarArea: Boolean =
                 if (!isAboveU && screenRealHeight - screenHeight > 1) {
                     y > screenHeight
@@ -558,13 +611,13 @@ class HomeHandleHooker(
                 motionTriggered = false
             }
 
-            // 跟手位移（照搬 MIUI Extra）：
-            // 竖屏非增强：仅在导航栏区域内跟 Y（系数 0.15，限幅栏内）
+            // 跟手位移（基于 MIUI Extra）：
+            // 竖屏非增强：仅在导航栏区域内跟 Y（系数 0.15，活动范围 ±2×原始栏高）
             if (isNavigationBarArea && action == MotionEvent.ACTION_MOVE && motionTriggered &&
                 followMoveEnabled && !boostModeEnabled && orientation == 0
             ) {
                 val offsetNeeded = -(baseY - y) * 0.15f + yOffset
-                if (abs(offsetNeeded) < barHeight / 2 - 6) {
+                if (abs(offsetNeeded) < barHeight * 2 - 6) {
                     mHomeHandle.translationY = offsetNeeded
                 }
             }
@@ -572,11 +625,12 @@ class HomeHandleHooker(
             if (action == MotionEvent.ACTION_MOVE && motionTriggered && followMoveEnabled) {
                 cancelHomeHandleXYAnim()
                 if (boostModeEnabled && orientation == 0) {
-                    // 增强模式：系数 0.2、限幅放宽为 barHeight/2 + 6（可突破栏范围）
+                    // 增强模式：活动范围限制在加高窗口内以保证完整显示，
+                    // 向上可用到窗口顶部，向下不超过屏幕底边
                     val offsetNeeded = -(baseY - y) * 0.2f + yOffset
-                    if (abs(offsetNeeded) < barHeight / 2 + 6) {
-                        mHomeHandle.translationY = offsetNeeded
-                    }
+                    val minY = yOffset - (barHeight - origBarHeight)
+                    val maxY = yOffset + origBarHeight / 2f
+                    mHomeHandle.translationY = offsetNeeded.coerceIn(minY, maxY)
                 } else if (orientation != 0) {
                     // 横屏小幅跟 Y
                     val offsetNeeded = -(baseY - y) * 0.02f + yOffset
@@ -735,7 +789,7 @@ class HomeHandleHooker(
 
                 updateSettings()
 
-                // 小白条动画增强：竖屏时手势栏窗口高度 ×2（原版逻辑）
+                // 增强模式：窗口高度 ×2（保留），insets 分离由下方分支处理
                 if (boostModeEnabled && orientationFor == 0) {
                     result.height *= 2
                 }
@@ -773,6 +827,18 @@ class HomeHandleHooker(
 
                 if (orientationFor == 0) {
                     barHeight = result.height
+                }
+
+                // 布局完成 / 窗口高度变化 / 旋转后重新校准静止位置（不在 MOVE 中累加）
+                if (boostModeEnabled && orientationFor == 0) {
+                    mHandler?.post {
+                        runCatching {
+                            if (!::mHomeHandle.isInitialized) return@runCatching
+                            yOffset = restOffsetForCurrentState() + boostBaseY()
+                            val animating = this::yAnimator.isInitialized && yAnimator.isRunning
+                            if (!animating) mHomeHandle.translationY = yOffset
+                        }
+                    }
                 }
 
                 // 应用 Inset

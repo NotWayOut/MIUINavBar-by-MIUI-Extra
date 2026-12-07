@@ -24,7 +24,7 @@
     <string name="chen_home_handle_follow_move_title">Allow home handle drag-follow</string>
     <string name="chen_home_handle_follow_move_summary">The home handle follows your finger horizontally while dragging</string>
     <string name="chen_home_handle_anim_turbo_mode_title">Home handle animation enhancement</string>
-    <string name="chen_home_handle_anim_turbo_mode_summary">Allow the home handle to move beyond the gesture bar (requires drag-follow)</string>
+    <string name="chen_home_handle_anim_turbo_mode_summary">The home handle can move beyond the gesture bar by up to one extra bar height (requires drag-follow)</string>
 
     <!-- Custom animation -->
     <string name="normal_state_title">Normal</string>

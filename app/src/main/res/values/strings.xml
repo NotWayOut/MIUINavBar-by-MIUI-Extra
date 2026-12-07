@@ -23,7 +23,7 @@
     <string name="chen_home_handle_follow_move_title">允许小白条跟手位移</string>
     <string name="chen_home_handle_follow_move_summary">拖动小白条时跟随手指横向移动</string>
     <string name="chen_home_handle_anim_turbo_mode_title">小白条动画增强</string>
-    <string name="chen_home_handle_anim_turbo_mode_summary">小白条可突破手势栏范围活动（需开启跟手位移）</string>
+    <string name="chen_home_handle_anim_turbo_mode_summary">小白条可突破手势栏一倍的范围活动（需开启跟手位移）</string>
 
     <!-- 自定义动画 -->
     <string name="normal_state_title">默认时</string>

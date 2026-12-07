@@ -22,7 +22,7 @@
 | 项目 | 要求 |
 |---|---|
 | 框架 | 支持 libxposed API 101 的 Xposed 框架（如 LSPosed） |
-| 系统 | OS1 A14 ~ OS3 A15 |
+| 系统 | OS1 A14 ~ OS3 A15 (miui也很简单就是了，vibe一下，主要是我没有miui的设备了) |
 | 权限 | Root（用于重启系统界面；小白条功能本身不依赖 Root） |
 | 作用域 | `com.android.systemui` |
 

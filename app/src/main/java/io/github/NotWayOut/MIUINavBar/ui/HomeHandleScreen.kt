@@ -10,6 +10,8 @@ import io.github.NotWayOut.MIUINavBar.R
 import io.github.NotWayOut.MIUINavBar.config.KEY_HIDE_LAUNCHER_ICON
 import io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_ANIM
 import io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_BLUR_EFFECT
+import io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_ANIM_TURBO_MODE
+import io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_FOLLOW_MOVE
 import io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_NO_SPACE
 import io.github.NotWayOut.MIUINavBar.utils.BackupUtils
 import top.yukonga.miuix.kmp.basic.Card
@@ -28,8 +30,14 @@ fun HomeHandleScreen(
 ) {
     val prefs = rememberSharedPreferences()
     val version = PrefsState.version.value
+    var immersiveEnabled by remember(prefs, version) {
+        mutableStateOf(prefs.getBoolean(KEY_HOME_HANDLE_NO_SPACE, false))
+    }
     var masterEnabled by remember(prefs, version) {
         mutableStateOf(prefs.getBoolean(KEY_HOME_HANDLE_ANIM, false))
+    }
+    var followEnabled by remember(prefs, version) {
+        mutableStateOf(prefs.getBoolean(KEY_HOME_HANDLE_FOLLOW_MOVE, true))
     }
     var showRestartDialog by remember { mutableStateOf(false) }
 
@@ -53,36 +61,52 @@ fun HomeHandleScreen(
         item {
             FrameworkStatusCard()
         }
-        // 总开关
-        item {
-            Card {
-                SwitchRow(
-                    key = KEY_HOME_HANDLE_ANIM,
-                    title = stringResource(R.string.chen_home_handle_anim_title),
-                    defaultValue = false,
-                    onCheckedChange = { masterEnabled = it },
-                )
-            }
-        }
-        // 小白条功能
+        // 总开关：沉浸式手势栏（关闭时模块不挂载任何 Hook）
         item {
             Card {
                 SwitchRow(
                     key = KEY_HOME_HANDLE_NO_SPACE,
                     title = stringResource(R.string.chen_home_handle_no_space_title),
                     summary = stringResource(R.string.chen_home_handle_no_space_summary),
-                    enabled = masterEnabled,
+                    onCheckedChange = { immersiveEnabled = it },
+                )
+            }
+        }
+        // 小白条动画（依赖沉浸总开关）
+        item {
+            Card {
+                SwitchRow(
+                    key = KEY_HOME_HANDLE_ANIM,
+                    title = stringResource(R.string.chen_home_handle_anim_title),
+                    defaultValue = false,
+                    enabled = immersiveEnabled,
+                    onCheckedChange = { masterEnabled = it },
                 )
                 ArrowRow(
                     title = stringResource(R.string.home_handle_anim_custom_title),
-                    enabled = masterEnabled,
+                    enabled = immersiveEnabled && masterEnabled,
                     onClick = onNavigateToCustomAnim,
                 )
                 SwitchRow(
                     key = KEY_HOME_HANDLE_BLUR_EFFECT,
                     title = stringResource(R.string.chen_home_handle_blur_effect_title),
                     summary = stringResource(R.string.chen_home_handle_blur_effect_summary),
-                    enabled = masterEnabled,
+                    enabled = immersiveEnabled && masterEnabled,
+                )
+                SwitchRow(
+                    key = KEY_HOME_HANDLE_FOLLOW_MOVE,
+                    title = stringResource(R.string.chen_home_handle_follow_move_title),
+                    summary = stringResource(R.string.chen_home_handle_follow_move_summary),
+                    defaultValue = true,
+                    enabled = immersiveEnabled && masterEnabled,
+                    onCheckedChange = { followEnabled = it },
+                )
+                SwitchRow(
+                    key = KEY_HOME_HANDLE_ANIM_TURBO_MODE,
+                    title = stringResource(R.string.chen_home_handle_anim_turbo_mode_title),
+                    summary = stringResource(R.string.chen_home_handle_anim_turbo_mode_summary),
+                    defaultValue = false,
+                    enabled = immersiveEnabled && masterEnabled && followEnabled,
                 )
             }
         }

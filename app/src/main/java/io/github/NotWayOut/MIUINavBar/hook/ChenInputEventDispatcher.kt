@@ -47,8 +47,8 @@ object ChenInputEventDispatcher {
                 Class.forName("android.hardware.input.InputManagerGlobal", false, classLoader)
             val inputManager = inputManagerGlobalCls.getMethod("getInstance").invoke(null)
             mInputMonitor = inputManager.javaClass.getMethod("monitorGestureInput", String::class.java, Int::class.java)
-                .invoke(inputManager, "Chen-HomeHandle-Touch", context.display?.displayId)
-            val inputChannel = mInputMonitor!!.javaClass.getMethod("getInputChannel").invoke(mInputMonitor)
+                .invoke(inputManager, "Chen-HomeHandle-Touch", context.display.displayId)
+            val inputChannel = mInputMonitor!!.javaClass.getMethod("getInputChannel").invoke(mInputMonitor)!!
             val looper = context.mainLooper
             val choreographer = Choreographer.getInstance()
             val chenListener = Proxy.newProxyInstance(

@@ -28,6 +28,8 @@ object BackupUtils {
         add(io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_NO_SPACE)
         add(io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_BLUR_EFFECT)
         add(io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_FORCE_ALPHA_AT_HOME)
+        add(io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_FOLLOW_MOVE)
+        add(io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_ANIM_TURBO_MODE)
         for (state in HomeHandleState.entries) {
             add("home_handle_setting_transdegree_${state.suffix}")
             add("home_handle_setting_scalex_${state.suffix}")

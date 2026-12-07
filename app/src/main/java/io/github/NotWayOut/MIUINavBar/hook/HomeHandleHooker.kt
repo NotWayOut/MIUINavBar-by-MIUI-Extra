@@ -33,6 +33,9 @@ import io.github.NotWayOut.MIUINavBar.config.HomeHandleSettings
 import io.github.NotWayOut.MIUINavBar.config.HomeHandleState
 import io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_BLUR_EFFECT
 import io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_FORCE_ALPHA_AT_HOME
+import io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_ANIM
+import io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_ANIM_TURBO_MODE
+import io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_FOLLOW_MOVE
 import io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_NO_SPACE
 import io.github.NotWayOut.MIUINavBar.config.RemoteConfig
 import io.github.NotWayOut.MIUINavBar.hook.MiBlurCompatUtils.getMiBackgroundBlurModeCompat
@@ -43,6 +46,7 @@ import io.github.NotWayOut.MIUINavBar.hook.MiBlurCompatUtils.setMiBackgroundBlur
 import io.github.NotWayOut.MIUINavBar.hook.MiBlurCompatUtils.setMiViewBlurMode
 import io.github.NotWayOut.MIUINavBar.hook.MiBlurCompatUtils.setPassWindowBlurEnabledCompat
 import java.lang.reflect.Field
+import kotlin.math.abs
 
 /**
  * 小白条（手势线）动画 Hook。
@@ -85,6 +89,7 @@ class HomeHandleHooker(
 
     private var mHomeHandleId = -1
     private var origBarHeight = 0
+    private var barHeight = 0
     private var useMiBlur = false
     private var mLightColor = -1
     private var mDarkColor = -1
@@ -92,9 +97,29 @@ class HomeHandleHooker(
     private var forceAlphaAtHome = false
     private var noSpace = false
 
+    /** 小白条动画子开关（volatile：输入分发线程在过滤层读取） */
+    @Volatile
+    private var animEnabled = false
+
+    /** 跟手位移开关（volatile：输入分发线程在过滤层读取） */
+    @Volatile
+    private var followMoveEnabled = false
+
+    /** 小白条动画增强：Y 可突破手势栏范围（键沿用 MIUI Extra 的动画增强键） */
+    @Volatile
+    private var boostModeEnabled = false
+
+    /** 跟手位移的 Y 基准偏移：取当前状态的目标 offsetY（同 MIUI Extra） */
+    private var yOffset = 0f
+
+    /** 跟手位移的按下基准点 */
+    private var baseX = 0f
+    private var baseY = 0f
+
     private var topActivityObserver: Any? = null
 
     private var mIsInHome = false
+    @Volatile
     private var motionTriggered = false
 
     private lateinit var normalSettings: HomeHandleSettings
@@ -139,11 +164,18 @@ class HomeHandleHooker(
         runCatching {
             prefs.registerOnSharedPreferenceChangeListener { _, _ -> settingsDirty = true }
         }
-        hookNavigationBarInflaterView()
-        hookNavigationBar()
-        hookTopActivityChanged()
-        hookNavigationHandle()
-        hookBarTransitions()
+
+        // 沉浸式手势栏是本模块总开关（MainHook 已校验），最小路径只挂 insets Hook；
+        // 小白条动画是可选子功能，关闭时完全不安装动画/输入监听相关 Hook
+        updateSettings(true)
+        hookBarLayoutParams()
+        if (prefs.getBoolean(KEY_HOME_HANDLE_ANIM, false)) {
+            hookNavigationBarReposition()
+            hookNavigationBarInflaterView()
+            hookTopActivityChanged()
+            hookNavigationHandle()
+            hookBarTransitions()
+        }
     }
 
     /* ---------------------------------- 配置读取 ---------------------------------- */
@@ -159,6 +191,25 @@ class HomeHandleHooker(
             useMiBlur = prefs.getBoolean(KEY_HOME_HANDLE_BLUR_EFFECT, false)
             forceAlphaAtHome = prefs.getBoolean(KEY_HOME_HANDLE_FORCE_ALPHA_AT_HOME, false)
             noSpace = prefs.getBoolean(KEY_HOME_HANDLE_NO_SPACE, false)
+            animEnabled = prefs.getBoolean(KEY_HOME_HANDLE_ANIM, false)
+            // 动画增强 / 跟手位移都是「小白条动画」的子功能
+            boostModeEnabled = animEnabled && prefs.getBoolean(KEY_HOME_HANDLE_ANIM_TURBO_MODE, false)
+
+            val followWasEnabled = followMoveEnabled
+            followMoveEnabled = animEnabled && prefs.getBoolean(KEY_HOME_HANDLE_FOLLOW_MOVE, true)
+            // 关闭跟手位移时立即结束可能残留的拖动会话并回弹归位
+            if (followWasEnabled && !followMoveEnabled) {
+                motionTriggered = false
+                mHandler?.post {
+                    runCatching {
+                        if (::normalSettings.isInitialized) {
+                            animateHomeHandleXYToNormal(
+                                if (mIsInHome) HomeHandleState.HOME else HomeHandleState.NORMAL
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -256,15 +307,25 @@ class HomeHandleHooker(
         yAnimator.start()
     }
 
+    private fun cancelHomeHandleXYAnim() {
+        if (this::xAnimator.isInitialized && xAnimator.isRunning) xAnimator.cancel()
+        if (this::yAnimator.isInitialized && yAnimator.isRunning) yAnimator.cancel()
+    }
+
     private fun animateHomeHandleXYToNormal(type: HomeHandleState) {
         val setting = when (type) {
             HomeHandleState.NORMAL -> normalSettings
             HomeHandleState.HOME -> onHomeSettings
             HomeHandleState.PRESSED -> pressedSettings
         }
+        yOffset = setting.offsetY + boostBaseY()
         animateHomeHandleX(setting.xyAnimDuration, setting.offsetX)
-        animateHomeHandleY(setting.xyAnimDuration, setting.offsetY)
+        animateHomeHandleY(setting.xyAnimDuration, yOffset)
     }
+
+    /** 增强模式下把小白条从栏底上移（实测本机上移 15px 脱离栏底） */
+    private fun boostBaseY(): Float =
+        if (boostModeEnabled && orientation == 0) -15f else 0f
 
     private fun opacityTo(to: Float, duration: Long) {
         if (!this::alphaAnimator.isInitialized) {
@@ -443,12 +504,17 @@ class HomeHandleHooker(
 
     private fun onInputEvent(inputEvent: InputEvent) {
         if (inputEvent !is MotionEvent) return
-        // 高频路径：只处理 DOWN/UP，MOVE 等直接丢弃，不做对象拷贝与主线程入队。
-        // actionMasked/y 在回调线程内同步读取（回调返回前事件对象有效），
-        // 此后系统会回收原始事件，因此只把标量值带到主线程。
+        // 高频路径：只处理 DOWN/UP，以及跟手拖动会话中的 MOVE，其余直接丢弃，
+        // 不做对象拷贝与主线程入队。actionMasked/x/y 在回调线程内同步读取
+        //（回调返回前事件对象有效），此后系统会回收原始事件，因此只把标量值带到主线程。
         val action = inputEvent.actionMasked
-        if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_UP) return
-        if (action == MotionEvent.ACTION_UP && !motionTriggered) return
+        val dragSession = motionTriggered && followMoveEnabled
+        if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_UP
+            && action != MotionEvent.ACTION_CANCEL
+            && !(action == MotionEvent.ACTION_MOVE && dragSession)
+        ) return
+        if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) && !motionTriggered) return
+        val x = inputEvent.x
         val y = inputEvent.y
 
         mHandler?.post {
@@ -475,10 +541,44 @@ class HomeHandleHooker(
                     opacityHomeHandle(HomeHandleState.PRESSED)
                     animateHomeHandleXYToNormal(HomeHandleState.PRESSED)
                 }
+                baseX = x
+                baseY = y
                 motionTriggered = true
+            } else if (action == MotionEvent.ACTION_DOWN) {
+                // 新触摸落在导航栏外：清理可能残留的旧拖动会话，避免用过期基准乱写位移
+                motionTriggered = false
             }
 
-            if (action == MotionEvent.ACTION_UP && motionTriggered) {
+            // 跟手位移（照搬 MIUI Extra）：
+            // 竖屏非增强：仅在导航栏区域内跟 Y（系数 0.15，限幅栏内）
+            if (isNavigationBarArea && action == MotionEvent.ACTION_MOVE && motionTriggered &&
+                followMoveEnabled && !boostModeEnabled && orientation == 0
+            ) {
+                val offsetNeeded = -(baseY - y) * 0.15f + yOffset
+                if (abs(offsetNeeded) < barHeight / 2 - 6) {
+                    mHomeHandle.translationY = offsetNeeded
+                }
+            }
+
+            if (action == MotionEvent.ACTION_MOVE && motionTriggered && followMoveEnabled) {
+                cancelHomeHandleXYAnim()
+                if (boostModeEnabled && orientation == 0) {
+                    // 增强模式：系数 0.2、限幅放宽为 barHeight/2 + 6（可突破栏范围）
+                    val offsetNeeded = -(baseY - y) * 0.2f + yOffset
+                    if (abs(offsetNeeded) < barHeight / 2 + 6) {
+                        mHomeHandle.translationY = offsetNeeded
+                    }
+                } else if (orientation != 0) {
+                    // 横屏小幅跟 Y
+                    val offsetNeeded = -(baseY - y) * 0.02f + yOffset
+                    if (abs(offsetNeeded) < barHeight / 2 + 6) {
+                        mHomeHandle.translationY = offsetNeeded
+                    }
+                }
+                mHomeHandle.translationX = -(baseX - x) * 0.2f
+            }
+
+            if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) && motionTriggered) {
                 val eventType = if (!mIsInHome) HomeHandleState.NORMAL else HomeHandleState.HOME
                 opacityHomeHandle(eventType)
                 animateHomeHandleXYToNormal(eventType)
@@ -605,7 +705,7 @@ class HomeHandleHooker(
         }
     }
 
-    private fun hookNavigationBar() {
+    private fun hookBarLayoutParams() {
         val clazz = Class.forName(NAVIGATION_BAR, false, classLoader)
 
         module.hook(clazz.getDeclaredMethod("getBarLayoutParamsForRotation", java.lang.Integer.TYPE))
@@ -624,6 +724,13 @@ class HomeHandleHooker(
                     origBarHeight = result.height
                 }
 
+                updateSettings()
+
+                // 小白条动画增强：竖屏时手势栏窗口高度 ×2（原版逻辑）
+                if (boostModeEnabled && orientationFor == 0) {
+                    result.height *= 2
+                }
+
                 lateinit var inset: Insets
                 lateinit var insets: Array<Insets>
                 lateinit var insetsProviderArr: Array<*>
@@ -640,13 +747,23 @@ class HomeHandleHooker(
                         .invoke(insetsProviderOverride) as Insets
                 }
 
-                updateSettings()
                 if (noSpace && orientationFor == 0) {
                     inset = if (isAboveU) {
                         Insets.of(inset.left, 0, inset.right, 0)
                     } else {
                         Insets.of(inset.left, result.height, inset.right, 0)
                     }
+                } else if (boostModeEnabled) {
+                    // 窗口加高部分不计入应用可用区 inset，应用仍只预留原始栏高
+                    inset = if (isAboveU) {
+                        Insets.of(inset.left, inset.top, inset.right, origBarHeight)
+                    } else {
+                        Insets.of(inset.left, result.height - origBarHeight, inset.right, 0)
+                    }
+                }
+
+                if (orientationFor == 0) {
+                    barHeight = result.height
                 }
 
                 // 应用 Inset
@@ -660,6 +777,10 @@ class HomeHandleHooker(
                 }
                 result
             }
+    }
+
+    private fun hookNavigationBarReposition() {
+        val clazz = Class.forName(NAVIGATION_BAR, false, classLoader)
 
         module.hook(clazz.getDeclaredMethod("repositionNavigationBar", java.lang.Integer.TYPE))
             .intercept { chain ->
@@ -821,11 +942,9 @@ class HomeHandleHooker(
         orientation = if (orientation == 1) 0 else 1
         if (sRealSizes[orientation] == null) {
             val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            val display = windowManager.defaultDisplay
-            val point = Point()
-            @Suppress("DEPRECATION")
-            display.getRealSize(point)
-            sRealSizes[orientation] = point
+            // maximumWindowMetrics 即整块物理显示屏（含系统栏区域），等价于旧 getRealSize
+            val bounds = windowManager.maximumWindowMetrics.bounds
+            sRealSizes[orientation] = Point(bounds.width(), bounds.height())
         }
         return sRealSizes[orientation]?.y ?: getScreenRealHeight(context)
     }

@@ -9,15 +9,22 @@
     <string name="home_handle_anim_custom_title">Custom Home Handle State</string>
 
     <!-- Master switch -->
-    <string name="chen_home_handle_anim_title">Master switch</string>
+    <string name="chen_home_handle_anim_title">Home handle animation</string>
 
     <!-- Immersive gesture bar -->
     <string name="chen_home_handle_no_space_title">Immersive Gesture Bar</string>
-    <string name="chen_home_handle_no_space_summary">The gesture bar will no longer take up space (may introduce layout errors, use with caution)</string>
+    <string name="chen_home_handle_no_space_summary">The gesture bar will no longer take up space (may introduce layout errors)</string>
 
     <!-- Blur material -->
     <string name="chen_home_handle_blur_effect_title">Apply blur material on the home handle</string>
     <string name="chen_home_handle_blur_effect_summary">Advanced material required</string>
+
+    <!-- Drag-follow -->
+    <!-- Home handle animation enhancement -->
+    <string name="chen_home_handle_follow_move_title">Allow home handle drag-follow</string>
+    <string name="chen_home_handle_follow_move_summary">The home handle follows your finger horizontally while dragging</string>
+    <string name="chen_home_handle_anim_turbo_mode_title">Home handle animation enhancement</string>
+    <string name="chen_home_handle_anim_turbo_mode_summary">Allow the home handle to move beyond the gesture bar (requires drag-follow)</string>
 
     <!-- Custom animation -->
     <string name="normal_state_title">Normal</string>

@@ -3,6 +3,7 @@ package io.github.NotWayOut.MIUINavBar.ui
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -32,13 +34,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.vectorResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import io.github.NotWayOut.MIUINavBar.App
 import io.github.NotWayOut.MIUINavBar.BuildConfig
@@ -54,6 +61,8 @@ import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Slider
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.SmallTopAppBar
+import top.yukonga.miuix.kmp.basic.TopAppBar
+import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextField
@@ -269,6 +278,14 @@ fun InputDialog(
     onConfirm: (String) -> Unit,
 ) {
     var text by remember(initialValue) { mutableStateOf(initialValue) }
+    val focusRequester = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    LaunchedEffect(Unit) {
+        // 弹层窗口拿到焦点后再请求输入框焦点，避免首次拉起失败
+        delay(120)
+        focusRequester.requestFocus()
+        keyboard?.show()
+    }
     OverlayDialog(
         title = title,
         show = true,
@@ -276,13 +293,16 @@ fun InputDialog(
     ) {
         RegisterDialogDismiss(show = true, onDismiss = onDismiss)
         Column(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             TextField(
                 value = text,
                 onValueChange = { text = it },
                 label = title,
+                modifier = Modifier.focusRequester(focusRequester),
             )
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -508,22 +528,16 @@ fun SettingsScaffold(
     overlay: @Composable () -> Unit = {},
     content: LazyListScope.() -> Unit,
 ) {
+    // 大标题折叠行为：与滚动列表共享同一个 scrollBehavior 才会产生联动
+    val scrollBehavior = if (showModuleName) MiuixScrollBehavior() else null
     Scaffold(
         topBar = {
             if (showModuleName) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .statusBarsPadding()
-                        .padding(start = 24.dp, end = 24.dp, top = 16.dp, bottom = 12.dp),
-                    horizontalArrangement = Arrangement.Start,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = stringResource(R.string.app_name),
-                        style = MiuixTheme.textStyles.title1.copy(fontSize = 30.sp),
-                    )
-                }
+                // 大标题顶栏：滚动后折叠为小标题（miuix 原生行为）
+                TopAppBar(
+                    title = stringResource(R.string.app_name),
+                    scrollBehavior = scrollBehavior,
+                )
             } else {
                 SmallTopAppBar(
                     title = title,
@@ -545,7 +559,12 @@ fun SettingsScaffold(
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
-                    .navigationBarsPadding(),
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .then(
+                        scrollBehavior?.let { Modifier.nestedScroll(it.nestedScrollConnection) }
+                            ?: Modifier
+                    ),
                 contentPadding = PaddingValues(
                     start = 12.dp,
                     end = 12.dp,

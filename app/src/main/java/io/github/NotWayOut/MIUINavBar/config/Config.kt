@@ -23,6 +23,12 @@ const val KEY_HOME_HANDLE_BLUR_EFFECT = "chen_home_handle_blur_effect"
 /** 在桌面时强制使用透明度调整 */
 const val KEY_HOME_HANDLE_FORCE_ALPHA_AT_HOME = "home_handle_force_alpha_at_home"
 
+/** 允许小白条跟手位移（拖动时跟随手指，MIUI Extra 的常驻行为） */
+const val KEY_HOME_HANDLE_FOLLOW_MOVE = "home_handle_follow_move"
+
+/** 小白条动画增强：Y 可突破手势栏范围活动；键沿用 MIUI Extra 的动画增强键，旧配置可直接恢复 */
+const val KEY_HOME_HANDLE_ANIM_TURBO_MODE = "chen_home_handle_anim_turbo_mode"
+
 /** 隐藏桌面图标 */
 const val KEY_HIDE_LAUNCHER_ICON = "hide_launcher_icon"
 

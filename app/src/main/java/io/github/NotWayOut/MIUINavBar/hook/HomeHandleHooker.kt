@@ -528,12 +528,21 @@ class HomeHandleHooker(
 
             val screenRealHeight = getScreenRealHeight(mContext!!)
             val screenHeight = getScreenHeight(mContext!!)
+            // 增强模式下窗口高度为原始的 ×2，多出的那一段也应算作可触发区域，
+            // 否则在加高区域触摸不会播放按下动画 / 开始跟手；
+            // 加高部分只取 80% 参与判定，避免触发范围偏大（可在 0.5~1.0 间微调）
+            val triggerHeight =
+                if (boostModeEnabled && orientation == 0 && barHeight > origBarHeight) {
+                    origBarHeight + (barHeight - origBarHeight) * 0.5f
+                } else {
+                    origBarHeight.toFloat()
+                }
             val isNavigationBarArea: Boolean =
                 if (!isAboveU && screenRealHeight - screenHeight > 1) {
                     y > screenHeight
                 } else {
-                    // U 以上：真实高度 - 原始导航栏高度更准确
-                    y > screenRealHeight - origBarHeight
+                    // U 以上：真实高度 - 触发区高度更准确
+                    y > screenRealHeight - triggerHeight
                 }
 
             if (isNavigationBarArea && action == MotionEvent.ACTION_DOWN) {
@@ -942,9 +951,12 @@ class HomeHandleHooker(
         orientation = if (orientation == 1) 0 else 1
         if (sRealSizes[orientation] == null) {
             val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            // maximumWindowMetrics 即整块物理显示屏（含系统栏区域），等价于旧 getRealSize
-            val bounds = windowManager.maximumWindowMetrics.bounds
-            sRealSizes[orientation] = Point(bounds.width(), bounds.height())
+            @Suppress("DEPRECATION")
+            val display = windowManager.defaultDisplay
+            val point = Point()
+            @Suppress("DEPRECATION")
+            display.getRealSize(point)
+            sRealSizes[orientation] = point
         }
         return sRealSizes[orientation]?.y ?: getScreenRealHeight(context)
     }

@@ -24,7 +24,7 @@
     <string name="chen_home_handle_follow_move_title">Allow home handle drag-follow</string>
     <string name="chen_home_handle_follow_move_summary">The home handle follows your finger horizontally while dragging</string>
     <string name="chen_home_handle_anim_turbo_mode_title">Home handle animation enhancement</string>
-    <string name="chen_home_handle_anim_turbo_mode_summary">The home handle can move beyond the gesture bar by up to one extra bar height (requires drag-follow)</string>
+    <string name="chen_home_handle_anim_turbo_mode_summary">The home handle can move beyond the gesture bar by up to one extra bar height</string>
 
     <!-- Custom animation -->
     <string name="normal_state_title">Normal</string>
@@ -45,6 +45,7 @@
     <string name="ok">OK</string>
     <string name="confirm">Confirm</string>
     <string name="cancel">Cancel</string>
+    <string name="nav_back">Back</string>
     <string name="input_value_invalid">Input value invalid!</string>
     <string name="need_restart_systemui">Restart SystemUI for changes other than animation parameters</string>
     <string name="restart_systemui">Restart SystemUI</string>
@@ -59,6 +60,9 @@
     <string name="restore_success">Settings restored successfully!</string>
     <string name="restore_failed">Failed to restore settings!</string>
     <string name="restore_invalid_file">Please select a .json config file!</string>
+    <string name="reset_config">Reset configuration</string>
+    <string name="reset_config_confirm">Restore default configuration?</string>
+    <string name="reset_config_success">Default configuration restored</string>
 
     <!-- Framework status -->
     <string name="framework_ok">Module activated</string>

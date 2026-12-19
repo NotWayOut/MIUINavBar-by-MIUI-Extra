@@ -86,5 +86,5 @@ object RemoteConfig {
  * 文件不会被 Hook 侧看到。框架未绑定时退化为应用私有文件。
  */
 fun localConfig(context: Context): SharedPreferences =
-    App.mService?.getRemotePreferences(PREFS_GROUP)
+    runCatching { App.mService?.getRemotePreferences(PREFS_GROUP) }.getOrNull()
         ?: context.getSharedPreferences(PREFS_GROUP, Context.MODE_PRIVATE)

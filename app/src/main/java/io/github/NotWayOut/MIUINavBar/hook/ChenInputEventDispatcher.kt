@@ -17,7 +17,7 @@ import java.lang.reflect.Proxy
  */
 object ChenInputEventDispatcher {
 
-    private val listeners = ArrayList<(InputEvent) -> Unit>()
+    private val listeners = java.util.concurrent.CopyOnWriteArrayList<(InputEvent) -> Unit>()
     private var inited = false
     private var mInputEventReceiver: Any? = null
     private var mInputMonitor: Any? = null
@@ -55,7 +55,9 @@ object ChenInputEventDispatcher {
                 classLoader,
                 arrayOf(inputEventListenerCls)
             ) { _, _, args ->
-                notifyListeners(args[0] as InputEvent)
+                val event = args?.getOrNull(0) as? InputEvent
+                if (event != null) notifyListeners(event)
+                null
             }
 
             mInputEventReceiver = createReceiver(
@@ -79,7 +81,9 @@ object ChenInputEventDispatcher {
             classLoader,
             arrayOf(miuiGestureListenerClass)
         ) { _, _, args ->
-            notifyListeners(args[0] as InputEvent)
+            val event = args?.getOrNull(0) as? InputEvent
+            if (event != null) notifyListeners(event)
+            null
         }
         val miuiGestureMonitorInstance = miuiGestureMonitorClass.getMethod("getInstance", Context::class.java)
             .invoke(null, context)
@@ -146,12 +150,13 @@ object ChenInputEventDispatcher {
 
     private fun notifyListeners(inputEvent: InputEvent) {
         for (listener in listeners) {
-            listener.invoke(inputEvent)
+            // 监听器异常不能进入框架输入派发链
+            runCatching { listener.invoke(inputEvent) }
         }
     }
 
     fun registerInputEventListener(listener: (InputEvent) -> Unit) {
-        listeners.add(listener)
+        if (!listeners.contains(listener)) listeners.add(listener)
     }
 
     fun unregisterInputEventListener(listener: (InputEvent) -> Unit) {

@@ -1,6 +1,8 @@
 package io.github.NotWayOut.MIUINavBar
 
 import android.app.Application
+import android.os.Handler
+import android.os.Looper
 import androidx.compose.runtime.mutableStateOf
 import io.github.libxposed.service.XposedService
 import io.github.libxposed.service.XposedServiceHelper
@@ -14,6 +16,16 @@ class App : Application(), XposedServiceHelper.OnServiceListener {
         @Volatile
         var mService: XposedService? = null
             private set
+
+        private val mainHandler = Handler(Looper.getMainLooper())
+
+        private fun runOnMain(block: () -> Unit) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                block()
+            } else {
+                mainHandler.post(block)
+            }
+        }
     }
 
     override fun onCreate() {
@@ -23,11 +35,13 @@ class App : Application(), XposedServiceHelper.OnServiceListener {
 
     override fun onServiceBind(service: XposedService) {
         mService = service
-        serviceState.value = service
+        runOnMain { serviceState.value = service }
     }
 
     override fun onServiceDied(service: XposedService) {
+        // 仅清理当前绑定实例，避免旧服务的延迟回调清掉新服务
+        if (mService !== service) return
         mService = null
-        serviceState.value = null
+        runOnMain { serviceState.value = null }
     }
 }

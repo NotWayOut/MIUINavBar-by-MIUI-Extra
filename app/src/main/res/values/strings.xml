@@ -23,7 +23,7 @@
     <string name="chen_home_handle_follow_move_title">允许小白条跟手位移</string>
     <string name="chen_home_handle_follow_move_summary">拖动小白条时跟随手指横向移动</string>
     <string name="chen_home_handle_anim_turbo_mode_title">小白条动画增强</string>
-    <string name="chen_home_handle_anim_turbo_mode_summary">小白条可突破手势栏一倍的范围活动（需开启跟手位移）</string>
+    <string name="chen_home_handle_anim_turbo_mode_summary">小白条可突破手势栏一倍的范围活动</string>
 
     <!-- 自定义动画 -->
     <string name="normal_state_title">默认时</string>
@@ -44,6 +44,7 @@
     <string name="ok">确定</string>
     <string name="confirm">确认</string>
     <string name="cancel">取消</string>
+    <string name="nav_back">返回</string>
     <string name="input_value_invalid">输入数值无效!</string>
     <string name="need_restart_systemui">除动画参数外，均需重启系统界面</string>
     <string name="restart_systemui">重启系统界面</string>
@@ -58,6 +59,9 @@
     <string name="restore_success">恢复配置成功!</string>
     <string name="restore_failed">恢复配置失败!</string>
     <string name="restore_invalid_file">请选择 .json 后缀的配置文件!</string>
+    <string name="reset_config">重置配置</string>
+    <string name="reset_config_confirm">确定要恢复默认配置吗？</string>
+    <string name="reset_config_success">已恢复默认配置</string>
 
     <!-- 框架状态 -->
     <string name="framework_ok">模块已激活</string>

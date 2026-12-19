@@ -75,7 +75,6 @@ fun SettingsApp(actions: SettingsActions) {
 @Composable
 private fun AppContent(actions: SettingsActions) {
     var screen by remember { mutableStateOf(SettingsScreen.Main) }
-    val onBack: (() -> Unit)? = if (screen == SettingsScreen.Main) null else ({ screen = SettingsScreen.Main })
     BackHandler(enabled = screen != SettingsScreen.Main || DialogDismissRegistry.hasOpenDialog) {
         // 返回键优先关闭已打开的弹窗，其次才返回主页
         if (DialogDismissRegistry.hasOpenDialog) {

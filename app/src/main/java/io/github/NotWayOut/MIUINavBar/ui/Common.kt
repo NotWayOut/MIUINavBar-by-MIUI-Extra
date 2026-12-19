@@ -90,25 +90,46 @@ fun rememberSharedPreferences(): SharedPreferences {
     val context = LocalContext.current
     val service = App.serviceState.value
     val prefs = remember(context, service) {
-        service?.getRemotePreferences(PREFS_GROUP)
+        service?.let { runCatching { it.getRemotePreferences(PREFS_GROUP) }.getOrNull() }
             ?: context.getSharedPreferences(PREFS_GROUP, Context.MODE_PRIVATE)
     }
+    // 同一 SharedPreferences 实例只注册一次监听，避免每个行组件重复注册导致
+    // 一次写入触发 N 次回调 / N 次 version 自增
     DisposableEffect(prefs) {
-        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
-            PrefsState.notifyChanged()
-        }
-        prefs.registerOnSharedPreferenceChangeListener(listener)
-        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+        PrefsState.observe(prefs)
+        onDispose { }
     }
     return prefs
 }
 
 /** 配置状态：版本号在配置变化时自增，供依赖配置的界面刷新 */
-object PrefsState {    val version = mutableIntStateOf(0)
+object PrefsState {
+    val version = mutableIntStateOf(0)
 
-    /** 配置发生变化（如恢复备份）后调用，通知界面刷新 */
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    private val singleListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        notifyChanged()
+    }
+    private val observed = java.util.IdentityHashMap<SharedPreferences, Boolean>()
+
+    /** 对同一 prefs 实例只注册一次监听（全局单一监听器，强引用持有） */
+    fun observe(prefs: SharedPreferences) {
+        synchronized(observed) {
+            if (observed.containsKey(prefs)) return
+            // 注册成功后才记录，注册失败允许下次重试
+            val ok = runCatching { prefs.registerOnSharedPreferenceChangeListener(singleListener) }.isSuccess
+            if (ok) observed[prefs] = true
+        }
+    }
+
+    /** 配置发生变化（如恢复备份）后调用，通知界面刷新（可跨线程调用） */
     fun notifyChanged() {
-        version.intValue += 1
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            version.intValue += 1
+        } else {
+            mainHandler.post { version.intValue += 1 }
+        }
     }
 }
 
@@ -235,22 +256,23 @@ fun SliderRow(
         )
     }
 
-    if (showDialog) {
-        InputDialog(
-            title = title,
-            initialValue = value.toString(),
-            onDismiss = { showDialog = false },
-            onConfirm = { text ->
-                val input = text.toIntOrNull()
-                if (input != null && input in min..max) {
-                    value = input
-                    prefs.edit().putInt(key, input).apply()
-                    notifySystemUiConfigChanged(context)
-                }
+    InputDialog(
+        title = title,
+        initialValue = value.toString(),
+        show = showDialog,
+        onDismiss = { showDialog = false },
+        onConfirm = { text ->
+            val input = text.toIntOrNull()
+            if (input != null && input in min..max) {
+                value = input
+                prefs.edit().putInt(key, input).apply()
+                notifySystemUiConfigChanged(context)
                 showDialog = false
-            },
-        )
-    }
+            } else {
+                android.widget.Toast.makeText(context, R.string.input_value_invalid, android.widget.Toast.LENGTH_SHORT).show()
+            }
+        },
+    )
 }
 
 /** 箭头跳转行 */
@@ -269,18 +291,23 @@ fun ArrowRow(
     )
 }
 
-/** 文本输入对话框 */
+/** 文本输入对话框（由 show 驱动显隐，调用方保持组合不提前移除） */
 @Composable
 fun InputDialog(
     title: String,
     initialValue: String,
+    show: Boolean = true,
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit,
 ) {
-    var text by remember(initialValue) { mutableStateOf(initialValue) }
+    var text by remember(show, initialValue) { mutableStateOf(initialValue) }
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    LaunchedEffect(Unit) {
+    LaunchedEffect(show) {
+        if (!show) {
+            keyboard?.hide()
+            return@LaunchedEffect
+        }
         // 弹层窗口拿到焦点后再请求输入框焦点，避免首次拉起失败
         delay(120)
         focusRequester.requestFocus()
@@ -288,10 +315,10 @@ fun InputDialog(
     }
     OverlayDialog(
         title = title,
-        show = true,
+        show = show,
         onDismissRequest = onDismiss,
     ) {
-        RegisterDialogDismiss(show = true, onDismiss = onDismiss)
+        RegisterDialogDismiss(show = show, onDismiss = onDismiss)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -328,21 +355,22 @@ fun InputDialog(
     }
 }
 
-/** 确认对话框 */
+/** 确认对话框（由 show 驱动显隐，调用方保持组合不提前移除） */
 @Composable
 fun ConfirmDialog(
     title: String,
     summary: String,
+    show: Boolean = true,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
 ) {
     OverlayDialog(
         title = title,
         summary = summary,
-        show = true,
+        show = show,
         onDismissRequest = onDismiss,
     ) {
-        RegisterDialogDismiss(show = true, onDismiss = onDismiss)
+        RegisterDialogDismiss(show = show, onDismiss = onDismiss)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -546,7 +574,7 @@ fun SettingsScaffold(
                             IconButton(onClick = onBack) {
                                 Icon(
                                     imageVector = MiuixIcons.Back,
-                                    contentDescription = stringResource(R.string.cancel),
+                                    contentDescription = stringResource(R.string.nav_back),
                                 )
                             }
                         }

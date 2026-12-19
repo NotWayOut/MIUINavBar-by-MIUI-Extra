@@ -31,13 +31,12 @@ class MainHook : XposedModule() {
         if (param.packageName != SYSTEM_UI) return
         log(Log.INFO, TAG, "SystemUI is ready, process: ${param.packageName}")
 
-        // 沉浸式手势栏是模块总开关（默认开启）：关闭时不挂载任何 Hook（零开销）
-        if (!RemoteConfig.prefs.getBoolean(KEY_HOME_HANDLE_NO_SPACE, true)) {
-            log(Log.INFO, TAG, "Immersive gesture bar is disabled")
-            return
-        }
-
         runCatching {
+            // 沉浸式手势栏是模块总开关（默认开启）：关闭时不挂载任何 Hook（零开销）
+            if (!RemoteConfig.prefs.getBoolean(KEY_HOME_HANDLE_NO_SPACE, true)) {
+                log(Log.INFO, TAG, "Immersive gesture bar is disabled")
+                return
+            }
             HomeHandleHooker(this, param.classLoader).hook()
             log(Log.INFO, TAG, "HomeHandleHooker hooked")
         }.onFailure {

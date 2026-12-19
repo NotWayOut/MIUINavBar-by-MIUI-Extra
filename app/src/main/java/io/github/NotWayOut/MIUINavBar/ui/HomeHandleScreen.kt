@@ -32,7 +32,7 @@ fun HomeHandleScreen(
     val prefs = rememberSharedPreferences()
     val version = PrefsState.version.value
     var immersiveEnabled by remember(prefs, version) {
-        mutableStateOf(prefs.getBoolean(KEY_HOME_HANDLE_NO_SPACE, false))
+        mutableStateOf(prefs.getBoolean(KEY_HOME_HANDLE_NO_SPACE, true))
     }
     var masterEnabled by remember(prefs, version) {
         mutableStateOf(prefs.getBoolean(KEY_HOME_HANDLE_ANIM, false))
@@ -41,22 +41,38 @@ fun HomeHandleScreen(
         mutableStateOf(prefs.getBoolean(KEY_HOME_HANDLE_FOLLOW_MOVE, false))
     }
     var showRestartDialog by remember { mutableStateOf(false) }
+    var showResetDialog by remember { mutableStateOf(false) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val resetSuccessText = stringResource(R.string.reset_config_success)
 
     SettingsScaffold(
         title = stringResource(R.string.home_handle_header),
         showModuleName = true,
         overlay = {
-            if (showRestartDialog) {
-                ConfirmDialog(
-                    title = stringResource(R.string.restart_systemui),
-                    summary = stringResource(R.string.restart_systemui_confirm),
-                    onDismiss = { showRestartDialog = false },
-                    onConfirm = {
-                        showRestartDialog = false
-                        onRestartSystemUi()
-                    },
-                )
-            }
+            ConfirmDialog(
+                title = stringResource(R.string.restart_systemui),
+                summary = stringResource(R.string.restart_systemui_confirm),
+                show = showRestartDialog,
+                onDismiss = { showRestartDialog = false },
+                onConfirm = {
+                    showRestartDialog = false
+                    onRestartSystemUi()
+                },
+            )
+            ConfirmDialog(
+                title = stringResource(R.string.reset_config),
+                summary = stringResource(R.string.reset_config_confirm),
+                show = showResetDialog,
+                onDismiss = { showResetDialog = false },
+                onConfirm = {
+                    showResetDialog = false
+                    BackupUtils.resetToDefaults(prefs)
+                    PrefsState.notifyChanged()
+                    notifySystemUiConfigChanged(context)
+                    onHideIconChange(false)
+                    android.widget.Toast.makeText(context, resetSuccessText, android.widget.Toast.LENGTH_SHORT).show()
+                },
+            )
         },
     ) {
         item {
@@ -89,12 +105,15 @@ fun HomeHandleScreen(
                     enabled = immersiveEnabled && masterEnabled,
                     onClick = onNavigateToCustomAnim,
                 )
-                SwitchRow(
-                    key = KEY_HOME_HANDLE_BLUR_EFFECT,
-                    title = stringResource(R.string.chen_home_handle_blur_effect_title),
-                    summary = stringResource(R.string.chen_home_handle_blur_effect_summary),
-                    enabled = immersiveEnabled && masterEnabled,
-                )
+                // 模糊材质仅 Android 14+（MIUI 15 / HyperOS）支持，MIUI 14 上直接隐藏
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    SwitchRow(
+                        key = KEY_HOME_HANDLE_BLUR_EFFECT,
+                        title = stringResource(R.string.chen_home_handle_blur_effect_title),
+                        summary = stringResource(R.string.chen_home_handle_blur_effect_summary),
+                        enabled = immersiveEnabled && masterEnabled,
+                    )
+                }
                 SwitchRow(
                     key = KEY_HOME_HANDLE_FOLLOW_MOVE,
                     title = stringResource(R.string.chen_home_handle_follow_move_title),
@@ -136,6 +155,10 @@ fun HomeHandleScreen(
                 ArrowRow(
                     title = stringResource(R.string.restore),
                     onClick = onPickDocument,
+                )
+                ArrowRow(
+                    title = stringResource(R.string.reset_config),
+                    onClick = { showResetDialog = true },
                 )
                 ArrowRow(
                     title = stringResource(R.string.about_title),

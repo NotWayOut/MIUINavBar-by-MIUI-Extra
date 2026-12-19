@@ -4,7 +4,7 @@
 
 功能提取自 [MIUI-Extra-YukiAPI](https://github.com/Art-Chen/MIUI-Extra-YukiAPI)（原作者 [Art_Chen](https://github.com/Art-Chen)）并彻底重写：
 
-- **Hook 层**：从 YukiHookAPI 迁移为 libxposed API 101 原生写法（`hook(executable).intercept { chain -> ... }`）
+- **Hook 层**：从 YukiHookAPI 迁移为 libxposed API 101 原生写法
 - **界面**：从 PreferenceFragment 迁移为 [miuix](https://github.com/compose-miuix-ui/miuix)（Compose Multiplatform）风格
 
 ---

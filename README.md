@@ -37,7 +37,7 @@
 | 项目 | 要求 |
 |---|---|
 | 框架 | 支持 libxposed API 101 的 Xposed 框架（如 LSPosed） |
-| 系统 | miui14a13 ~ os3a15） |
+| 系统 | （miui14a13 ~ os3a15） |
 | 作用域 | `com.android.systemui` |
 | 权限 | root 仅用于「重启系统界面」快捷操作，小白条功能本身不依赖 root |
 

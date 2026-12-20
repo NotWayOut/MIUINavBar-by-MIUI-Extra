@@ -23,7 +23,7 @@
     <string name="chen_home_handle_follow_move_title">允许小白条跟手位移</string>
     <string name="chen_home_handle_follow_move_summary">拖动小白条时跟随手指横向移动</string>
     <string name="chen_home_handle_anim_turbo_mode_title">小白条动画增强</string>
-    <string name="chen_home_handle_anim_turbo_mode_summary">小白条可突破手势栏一倍的范围活动</string>
+    <string name="chen_home_handle_anim_turbo_mode_summary">小白条可突破手势栏一倍的范围活动，需重启系统界面生效</string>
 
     <!-- 自定义动画 -->
     <string name="normal_state_title">默认时</string>
@@ -46,7 +46,9 @@
     <string name="cancel">取消</string>
     <string name="nav_back">返回</string>
     <string name="input_value_invalid">输入数值无效!</string>
-    <string name="need_restart_systemui">除动画参数外，均需重启系统界面</string>
+    <string name="config_unavailable">配置服务未就绪，请先在 Xposed 管理器中启用模块并重新打开本应用</string>
+    <string name="config_save_failed">保存配置失败</string>
+    <string name="need_restart_systemui">除自定义动画数值外，均需重启系统界面</string>
     <string name="restart_systemui">重启系统界面</string>
     <string name="restart_systemui_confirm">确定要重启系统界面吗？</string>
     <string name="hide_launcher_icon">隐藏桌面图标</string>
@@ -70,6 +72,8 @@
     <string name="framework_inactive_tips">请在 Xposed 管理器中激活本模块，并勾选系统界面作用域</string>
     <string name="framework_unsupported">框架版本过低</string>
     <string name="framework_unsupported_tips">当前框架 API 版本不受支持，需要 libXposed API 101 及以上</string>
+    <string name="framework_checking">正在检测 Root 权限</string>
+    <string name="framework_checking_tips">正在检测 Root 权限，请稍候</string>
     <string name="framework_no_root">未获取 Root 权限</string>
     <string name="framework_no_root_tips">小白条动画可正常使用，重启系统界面需要 Root 权限</string>
     <string name="module_version">模块版本：%1$s</string>

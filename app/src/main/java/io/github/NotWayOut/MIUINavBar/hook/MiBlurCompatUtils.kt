@@ -16,6 +16,7 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object MiBlurCompatUtils {
 
+    @Volatile
     var classLoader: ClassLoader? = null
 
     @Volatile

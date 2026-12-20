@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Insets
 import android.graphics.Point
@@ -40,6 +41,7 @@ import io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_ANIM_TURBO_MODE
 import io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_FOLLOW_MOVE
 import io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_NO_SPACE
 import io.github.NotWayOut.MIUINavBar.config.RemoteConfig
+import io.github.NotWayOut.MIUINavBar.config.getBooleanOr
 import io.github.NotWayOut.MIUINavBar.hook.MiBlurCompatUtils.getMiBackgroundBlurModeCompat
 import io.github.NotWayOut.MIUINavBar.hook.MiBlurCompatUtils.getPassWindowBlurEnabled
 import io.github.NotWayOut.MIUINavBar.hook.MiBlurCompatUtils.isSupportMiBlur
@@ -48,6 +50,10 @@ import io.github.NotWayOut.MIUINavBar.hook.MiBlurCompatUtils.setMiBackgroundBlur
 import io.github.NotWayOut.MIUINavBar.hook.MiBlurCompatUtils.setMiViewBlurMode
 import io.github.NotWayOut.MIUINavBar.hook.MiBlurCompatUtils.setPassWindowBlurEnabledCompat
 import java.lang.reflect.Field
+import java.util.Collections
+import java.util.WeakHashMap
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -78,10 +84,29 @@ class HomeHandleHooker(
 
     private val prefs = RemoteConfig.prefs
 
+    private data class ConfigSnapshot(
+        val normal: HomeHandleSettings,
+        val pressed: HomeHandleSettings,
+        val home: HomeHandleSettings,
+    ) {
+        fun settings(type: HomeHandleState): HomeHandleSettings = when (type) {
+            HomeHandleState.NORMAL -> normal
+            HomeHandleState.PRESSED -> pressed
+            HomeHandleState.HOME -> home
+        }
+    }
+
+    /** 配置版本号：每次写入/广播自增，避免布尔 dirty 标志丢失并发更新 */
+    private val configVersion = AtomicLong(1L)
+
     @Volatile
-    private var settingsDirty = true
+    private var processedConfigVersion = 0L
+
+    @Volatile
+    private var settingsSnapshot: ConfigSnapshot? = null
 
     /** 本次 SystemUI 启动是否安装了动画相关 Hook（开关类修改需重启生效） */
+    @Volatile
     private var animHooksInstalled = false
 
     /** 小白条视图是否可用（非虚拟键模式且找到 home_handle） */
@@ -100,20 +125,27 @@ class HomeHandleHooker(
     private var inputEventListener: ((InputEvent) -> Unit)? = null
     private var broadcastReceiver: BroadcastReceiver? = null
     private var prefsListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
+    @Volatile
     private var virtualModeToastShown = false
 
     /** 分发线程侧的触摸跟踪标记（替代读取主线程的 motionTriggered，避免首帧 MOVE 丢失） */
     @Volatile
     private var touchTracking = false
 
-    /** 按下时间（用于区分长按引发的 CANCEL 与真正的取消） */
-    private var downEventTime = 0L
+    /** DOWN 事件序号与主线程已处理序号：仅用于放行 DOWN 尚未处理期间的首段 MOVE */
+    private val downSerial = AtomicLong(0L)
+    @Volatile
+    private var processedDownSerial = 0L
 
     private val settingsLock = Any()
 
+    @Volatile
     private var prefsHasFileChanged: java.lang.reflect.Method? = null
+    @Volatile
     private var prefsReloadMethod: java.lang.reflect.Method? = null
+    @Volatile
     private var prefsReflectResolved = false
+    @Volatile
     private var lastPrefsCheckElapsed = 0L
 
     @Volatile
@@ -123,16 +155,39 @@ class HomeHandleHooker(
     private var mHandler: Handler? = null
 
     private lateinit var mHomeHandle: View
+    private var layoutListenerTarget: View? = null
+
+    private val layoutChangeListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+        recalibrateIfBoost()
+    }
 
     private var mHomeHandleId = -1
+    @Volatile
     private var origBarHeight = 0
+    @Volatile
     private var barHeight = 0
     @Volatile
+    private var fallbackBarHeight = 0
+    @Volatile
     private var useMiBlur = false
+
+    private val colorLock = Any()
+    @Volatile
     private var mLightColor = -1
+    @Volatile
     private var mDarkColor = -1
     @Volatile
+    private var hasCapturedBaseColors = false
+    @Volatile
+    private var baseDarkColor = 0
+    @Volatile
+    private var baseLightColor = 0
+
+    @Volatile
     private var orientation = 0
+    @Volatile
+    private var orientationKnown = false
+    @Volatile
     private var forceAlphaAtHome = false
     @Volatile
     private var noSpace = false
@@ -148,6 +203,11 @@ class HomeHandleHooker(
     /** 小白条动画增强：Y 可突破手势栏范围（键沿用 MIUI Extra 的动画增强键） */
     @Volatile
     private var boostModeEnabled = false
+
+    /** 启动时已就绪的增强模式窗口状态，后续运行时不热切换（切换需重启 SystemUI） */
+    @Volatile
+    private var boostWindowArmed = false
+    private var startupConfigInitialized = false
 
     /**
      * 增强模式下小白条绘制区底边距屏幕物理底边的目标值（px）。
@@ -169,16 +229,13 @@ class HomeHandleHooker(
     private var baseX = 0f
     private var baseY = 0f
 
+    @Volatile
     private var topActivityObserver: Any? = null
 
     @Volatile
     private var mIsInHome = false
     @Volatile
     private var motionTriggered = false
-
-    private lateinit var normalSettings: HomeHandleSettings
-    private lateinit var pressedSettings: HomeHandleSettings
-    private lateinit var onHomeSettings: HomeHandleSettings
 
     private lateinit var zoomXAnimator: ValueAnimator
     private lateinit var zoomYAnimator: ValueAnimator
@@ -188,50 +245,82 @@ class HomeHandleHooker(
 
     private var currBlurRadius = 0
     private var lastBlurRadius = 0
+    private var blurPrepared = false
+
+    private val handler: Handler
+        get() = mHandler ?: Handler(Looper.getMainLooper()).also { mHandler = it }
 
     private val opacityHomeHandleRunnable = Runnable {
-        if (alphaAnimator.isRunning) {
-            alphaAnimator.cancel()
+        if (!handleSupported || !::mHomeHandle.isInitialized) return@Runnable
+        if (::alphaAnimator.isInitialized) {
+            if (alphaAnimator.isRunning) {
+                alphaAnimator.cancel()
+            }
+            alphaAnimator.start()
         }
-        alphaAnimator.start()
     }
 
-    private val doOnOpacityUpdate = ValueAnimator.AnimatorUpdateListener {
+    private val blurUpdateListener = ValueAnimator.AnimatorUpdateListener {
         runCatching {
             if (!::mHomeHandle.isInitialized) return@runCatching
-            if (!blurActive) {
-                // 非模糊模式：动画过程中调整透明度
-                mHomeHandle.alpha = it.animatedValue as Float
-            } else {
-                // 模糊模式：调整模糊半径（值域为 transDegree/10，四舍五入还原为像素）
-                currBlurRadius = ((it.animatedValue as Float) * 10f).roundToInt()
-                // setRadius 开销较大，仅在变化时调用
-                if (currBlurRadius != lastBlurRadius) {
-                    mHomeHandle.setMiBackgroundBlurRadius(currBlurRadius)
-                    lastBlurRadius = currBlurRadius
-                }
+            // 模糊模式：调整模糊半径（值域为 transDegree/10，四舍五入还原为像素）
+            val radius = ((it.animatedValue as Float) * 10f).roundToInt().coerceAtLeast(0)
+            currBlurRadius = radius
+            // setRadius 开销较大，仅在变化时调用
+            if (currBlurRadius != lastBlurRadius) {
+                mHomeHandle.setMiBackgroundBlurRadius(currBlurRadius)
+                lastBlurRadius = currBlurRadius
             }
         }
     }
+
+    private val directAlphaUpdateListener = ValueAnimator.AnimatorUpdateListener {
+        runCatching {
+            if (::mHomeHandle.isInitialized) mHomeHandle.alpha = it.animatedValue as Float
+        }
+    }
+
+    private val cancelWatchdog = Runnable {
+        runCatching {
+            if (!motionTriggered) return@runCatching
+            motionTriggered = false
+            if (!handleSupported || !::mHomeHandle.isInitialized) return@runCatching
+            if (!animEnabled) return@runCatching
+            val state = if (mIsInHome) HomeHandleState.HOME else HomeHandleState.NORMAL
+            opacityHomeHandle(state)
+            animateHomeHandleXYToNormal(state)
+        }.onFailure {
+            logErrorOnce("cancelWatchdog", "cancel watchdog failed", it)
+        }
+    }
+
+    private val doubledLayoutParams: MutableSet<WindowManager.LayoutParams> =
+        Collections.synchronizedSet(
+            Collections.newSetFromMap(WeakHashMap<WindowManager.LayoutParams, Boolean>())
+        )
 
     fun hook() {
         MiBlurCompatUtils.classLoader = classLoader
 
         // 部分框架的远程首选项不支持变更监听，注册失败时退化为按需 reload；
         // 保存强引用（RemotePreferences 内部可能弱引用持有监听器）
-        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> settingsDirty = true }
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> markSettingsDirty() }
         prefsListener = listener
         runCatching {
             prefs.registerOnSharedPreferenceChangeListener(listener)
         }
 
-        // 本次启动的动画 Hook 安装决策（开关类修改需重启 SystemUI 生效）
-        animHooksInstalled = prefs.getBoolean(KEY_HOME_HANDLE_ANIM, false)
+        // 先 reload 再读取本次启动的动画 Hook 安装决策（开关类修改需重启 SystemUI 生效）
+        markSettingsDirty()
+        refreshPrefsIfChanged()
+        animHooksInstalled = prefs.getBooleanOr(KEY_HOME_HANDLE_ANIM, false)
         updateSettings(true)
-        // 每条 Hook 独立安装：单个失败不影响其他可选功能
+        // 每条 Hook 独立安装：单个失败不影响其他可选功能；框架 Error 不吞
         fun install(name: String, block: () -> Unit) {
-            runCatching(block).onFailure {
-                module.log(Log.ERROR, MainHook.TAG, "Failed to install hook: $name", it)
+            try {
+                block()
+            } catch (e: Exception) {
+                logErrorOnce("install:$name", "Failed to install hook: $name", e)
             }
         }
         // 沉浸式手势栏是本模块总开关（MainHook 已校验），最小路径只挂 insets Hook；
@@ -239,7 +328,11 @@ class HomeHandleHooker(
         install("barLayoutParams") { hookBarLayoutParams() }
         if (animHooksInstalled) {
             install("navigationBarReposition") { hookNavigationBarReposition() }
-            install("navigationBarInflaterView") { hookNavigationBarInflaterView() }
+            if (!isAboveU) {
+                install("inflaterCreateView") { hookInflaterCreateView() }
+            }
+            install("inflaterConstructor") { hookInflaterConstructor() }
+            install("inflaterInflateLayout") { hookInflaterInflateLayout() }
             install("topActivity") { hookTopActivityChanged() }
             install("navigationHandle") { hookNavigationHandle() }
             install("barTransitions") { hookBarTransitions() }
@@ -248,59 +341,117 @@ class HomeHandleHooker(
 
     /* ---------------------------------- 配置读取 ---------------------------------- */
 
-    private fun updateSettings(force: Boolean = false) {
-        refreshPrefsIfChanged()
-        if (!force && !settingsDirty) return
-        synchronized(settingsLock) {
-            if (!force && !settingsDirty) return
-            settingsDirty = false
-            normalSettings = HomeHandleSettings.from(prefs, HomeHandleState.NORMAL)
-            pressedSettings = HomeHandleSettings.from(prefs, HomeHandleState.PRESSED)
-            onHomeSettings = HomeHandleSettings.from(prefs, HomeHandleState.HOME)
+    private fun markSettingsDirty() {
+        configVersion.incrementAndGet()
+    }
 
-            noSpace = prefs.getBoolean(KEY_HOME_HANDLE_NO_SPACE, true)
-            // 模糊材质仅 Android 14+（MIUI 15 / HyperOS）支持，MIUI 14 及以下强制关闭
-            useMiBlur = noSpace && animHooksInstalled &&
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
-                prefs.getBoolean(KEY_HOME_HANDLE_BLUR_EFFECT, false)
-            forceAlphaAtHome = prefs.getBoolean(KEY_HOME_HANDLE_FORCE_ALPHA_AT_HOME, false)
-
-            // 动画相关功能要求：沉浸总开关开启 + 本次启动已安装动画 Hook
-            animEnabled = noSpace && animHooksInstalled && prefs.getBoolean(KEY_HOME_HANDLE_ANIM, false)
-
-            val followWasEnabled = followMoveEnabled
-            followMoveEnabled = animEnabled && prefs.getBoolean(KEY_HOME_HANDLE_FOLLOW_MOVE, false)
-            val boostWasEnabled = boostModeEnabled
-            // 动画增强是跟手位移的子功能：跟手关闭时整个增强逻辑（窗口、insets、
-            // 位置补偿、触发区、拖动范围）全部失效
-            boostModeEnabled = followMoveEnabled &&
-                prefs.getBoolean(KEY_HOME_HANDLE_ANIM_TURBO_MODE, false)
-
-            // 关闭跟手位移 / 动画增强时立即结束可能残留的拖动会话并回弹归位
-            if ((followWasEnabled && !followMoveEnabled) || (boostWasEnabled && !boostModeEnabled)) {
-                motionTriggered = false
-                postRestoreRest()
+    /** 广播到达时主动刷新并重绘空闲状态，避免配置只在下一次触摸后生效。 */
+    private fun refreshFromConfigBroadcast() {
+        markSettingsDirty()
+        handler.post {
+            try {
+                updateSettings()
+            } catch (e: Exception) {
+                logErrorOnce("configBroadcast", "config broadcast refresh failed", e)
             }
         }
     }
 
-    /** 主线程回弹到当前状态的静止位置 */
+    private fun updateSettings(force: Boolean = false, notifyRest: Boolean = true) {
+        refreshPrefsIfChanged()
+        val versionAtStart = configVersion.get()
+        if (!force && versionAtStart == processedConfigVersion) return
+        synchronized(settingsLock) {
+            val snapshotVersion = configVersion.get()
+            if (!force && snapshotVersion == processedConfigVersion) return
+
+            val previousSnapshot = settingsSnapshot
+            val previousUseMiBlur = useMiBlur
+            val previousForceAlphaAtHome = forceAlphaAtHome
+
+            val snapshot = ConfigSnapshot(
+                normal = HomeHandleSettings.from(prefs, HomeHandleState.NORMAL),
+                pressed = HomeHandleSettings.from(prefs, HomeHandleState.PRESSED),
+                home = HomeHandleSettings.from(prefs, HomeHandleState.HOME),
+            )
+            settingsSnapshot = snapshot
+
+            noSpace = prefs.getBooleanOr(KEY_HOME_HANDLE_NO_SPACE, true)
+            forceAlphaAtHome = prefs.getBooleanOr(KEY_HOME_HANDLE_FORCE_ALPHA_AT_HOME, false)
+
+            // 动画相关功能要求：沉浸总开关开启 + 本次启动已安装动画 Hook
+            val animWasEnabled = animEnabled
+            animEnabled = noSpace && animHooksInstalled && prefs.getBooleanOr(KEY_HOME_HANDLE_ANIM, false)
+            // 模糊材质仅 Android 14+（MIUI 15 / HyperOS）支持，且依赖动画已启用
+            useMiBlur = animEnabled &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                prefs.getBooleanOr(KEY_HOME_HANDLE_BLUR_EFFECT, false)
+
+            val followWasEnabled = followMoveEnabled
+            followMoveEnabled = animEnabled && prefs.getBooleanOr(KEY_HOME_HANDLE_FOLLOW_MOVE, false)
+            val boostWasEnabled = boostModeEnabled
+            // 动画增强依赖启动时窗口/inset 的 Hook 状态，运行时不热切换（需重启 SystemUI）
+            if (!startupConfigInitialized) {
+                boostWindowArmed = followMoveEnabled &&
+                    prefs.getBooleanOr(KEY_HOME_HANDLE_ANIM_TURBO_MODE, false)
+                startupConfigInitialized = true
+            }
+            // 动画增强是跟手位移的子功能：跟手关闭时整个增强逻辑（窗口、insets、
+            // 位置补偿、触发区、拖动范围）全部失效
+            boostModeEnabled = followMoveEnabled && boostWindowArmed
+
+            val settingsChanged = previousSnapshot != null && (
+                previousSnapshot != snapshot ||
+                    previousUseMiBlur != useMiBlur ||
+                    previousForceAlphaAtHome != forceAlphaAtHome
+                )
+
+            // 关闭动画 / 跟手位移 / 动画增强时立即结束可能残留的拖动会话并回弹归位
+            if ((animWasEnabled && !animEnabled) ||
+                (followWasEnabled && !followMoveEnabled) ||
+                (boostWasEnabled && !boostModeEnabled)
+            ) {
+                motionTriggered = false
+                clearCancelWatchdog()
+                postRestoreRest()
+            } else if (notifyRest && settingsChanged &&
+                !motionTriggered && handleSupported && ::mHomeHandle.isInitialized
+            ) {
+                // 动画参数热刷新：空闲时立即按新配置重绘当前小白条（含关闭模糊清理）
+                postRestoreRest()
+            }
+            // 以读取开始时的版本作为已处理版本；读取期间若有新写入，版本不等会触发下次刷新
+            processedConfigVersion = snapshotVersion
+        }
+    }
+
+    /** 主线程回弹到当前状态的静止位置与透明度 */
     private fun postRestoreRest() {
-        mHandler?.post {
+        handler.post {
             runCatching {
-                if (!::normalSettings.isInitialized || !::mHomeHandle.isInitialized) return@runCatching
-                animateHomeHandleXYToNormal(if (mIsInHome) HomeHandleState.HOME else HomeHandleState.NORMAL)
+                if (settingsSnapshot == null || !::mHomeHandle.isInitialized) return@runCatching
+                val state = if (mIsInHome) HomeHandleState.HOME else HomeHandleState.NORMAL
+                opacityHomeHandle(state)
+                animateHomeHandleXYToNormal(state)
+            }.onFailure {
+                logErrorOnce("postRestoreRest", "postRestoreRest failed", it)
             }
         }
     }
 
     /** 在指定线程执行（默认转到主线程），异常不外泄 */
     private fun runOnMain(block: () -> Unit) {
-        val handler = mHandler
-        if (handler != null && Looper.myLooper() != Looper.getMainLooper()) {
-            handler.post { runCatching { block() } }
+        val wrapped: () -> Unit = {
+            try {
+                block()
+            } catch (e: Exception) {
+                logErrorOnce("runOnMain", "runOnMain failed", e)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            wrapped()
         } else {
-            runCatching { block() }
+            handler.post(wrapped)
         }
     }
 
@@ -330,17 +481,21 @@ class HomeHandleHooker(
      */
     private fun refreshPrefsIfChanged() {
         if (!prefsReflectResolved) {
-            prefsReflectResolved = true
-            prefsHasFileChanged = runCatching {
-                prefs.javaClass.getMethod("hasFileChanged")
-            }.getOrNull()
-            prefsReloadMethod = runCatching {
-                prefs.javaClass.getMethod("reload")
-            }.getOrNull()
+            synchronized(settingsLock) {
+                if (!prefsReflectResolved) {
+                    prefsHasFileChanged = runCatching {
+                        prefs.javaClass.getMethod("hasFileChanged")
+                    }.getOrNull()
+                    prefsReloadMethod = runCatching {
+                        prefs.javaClass.getMethod("reload")
+                    }.getOrNull()
+                    prefsReflectResolved = true
+                }
+            }
         }
 
         // 广播/监听驱动的热刷新：读取配置前先 reload，避免读到旧缓存
-        if (settingsDirty) {
+        if (configVersion.get() != processedConfigVersion) {
             runCatching { prefsReloadMethod?.invoke(prefs) }
             lastPrefsCheckElapsed = SystemClock.elapsedRealtime()
             return
@@ -357,7 +512,7 @@ class HomeHandleHooker(
 
         if (changed) {
             runCatching { prefsReloadMethod?.invoke(prefs) }
-            settingsDirty = true
+            markSettingsDirty()
         }
     }
 
@@ -430,24 +585,29 @@ class HomeHandleHooker(
 
     private fun animateHomeHandleXYToNormal(type: HomeHandleState) {
         if (!handleSupported || !::mHomeHandle.isInitialized) return
-        val setting = when (type) {
-            HomeHandleState.NORMAL -> normalSettings
-            HomeHandleState.HOME -> onHomeSettings
-            HomeHandleState.PRESSED -> pressedSettings
-        }
+        val snapshot = settingsSnapshot ?: return
+        val setting = snapshot.settings(type)
         yOffset = setting.offsetY + boostBaseY()
         animateHomeHandleX(setting.xyAnimDuration, setting.offsetX)
         animateHomeHandleY(setting.xyAnimDuration, yOffset)
     }
 
     /** 当前状态（桌面/非桌面）的静止 Y 偏移配置值 */
-    private fun restOffsetForCurrentState(): Float =
-        if (mIsInHome && this::onHomeSettings.isInitialized) {
-            onHomeSettings.offsetY
-        } else if (this::normalSettings.isInitialized) {
-            normalSettings.offsetY
-        } else {
-            0f
+    private fun restOffsetForCurrentState(): Float {
+        val snapshot = settingsSnapshot ?: return 0f
+        return if (mIsInHome) snapshot.home.offsetY else snapshot.normal.offsetY
+    }
+
+    /** 未收到 reposition 回调时以当前 Configuration 作为方向兜底 */
+    private val currentOrientation: Int
+        get() {
+            if (orientationKnown) return orientation
+            val ctx = mContext ?: return orientation
+            return when (ctx.resources.configuration.orientation) {
+                Configuration.ORIENTATION_LANDSCAPE -> 1
+                Configuration.ORIENTATION_PORTRAIT -> 0
+                else -> orientation
+            }
         }
 
     /**
@@ -460,7 +620,7 @@ class HomeHandleHooker(
      *（getLocationOnScreen 减去当前 translationY）。横屏不参与（返回 0）。
      */
     private fun boostBaseY(): Float {
-        if (!boostModeEnabled || orientation != 0) return 0f
+        if (!boostModeEnabled || currentOrientation != 0) return 0f
         if (!handleSupported || !::mHomeHandle.isInitialized || mHomeHandle.height <= 0) return 0f
         val ctx = mContext ?: return 0f
         val screenHeight = getScreenRealHeight(ctx)
@@ -508,6 +668,70 @@ class HomeHandleHooker(
         return mHomeHandle.height - PILL_BOTTOM_INSET_PX
     }
 
+    private fun captureColorsIfNeeded(handle: Any) {
+        if (hasCapturedBaseColors) return
+        synchronized(colorLock) {
+            if (hasCapturedBaseColors) return
+            val dark = handle.getIntFieldCompat("mDarkColor")
+            val light = handle.getIntFieldCompat("mLightColor")
+            baseDarkColor = dark
+            baseLightColor = light
+            mDarkColor = dark
+            mLightColor = light
+            hasCapturedBaseColors = true
+            applyColorAlpha(blurActive && currentOrientation == 0)
+        }
+    }
+
+    private fun applyColorAlpha(blurred: Boolean) {
+        if (!hasCapturedBaseColors) return
+        val darkAlpha = if (blurred) 0x55 else 0xee
+        val lightAlpha = if (blurred) 0x77 else 0xdd
+        mDarkColor = Color.argb(
+            darkAlpha, Color.red(baseDarkColor), Color.green(baseDarkColor), Color.blue(baseDarkColor)
+        )
+        mLightColor = Color.argb(
+            lightAlpha, Color.red(baseLightColor), Color.green(baseLightColor), Color.blue(baseLightColor)
+        )
+    }
+
+    private fun applyBlurRadius(radius: Int) {
+        currBlurRadius = radius
+        if (!::mHomeHandle.isInitialized) return
+        if (radius != lastBlurRadius) {
+            mHomeHandle.setMiBackgroundBlurRadius(radius)
+            lastBlurRadius = radius
+        }
+    }
+
+    private fun prepareBlurMode() {
+        mHomeHandle.alpha = 1f
+        if (mHomeHandle.getMiBackgroundBlurModeCompat() != 1) {
+            mHomeHandle.setMiBackgroundBlurModeCompat(1)
+            mHomeHandle.setMiViewBlurMode(2)
+            mHomeHandle.setPassWindowBlurEnabledCompat(true)
+            currBlurRadius = 0
+            lastBlurRadius = 0
+            mHomeHandle.setMiBackgroundBlurRadius(0)
+        } else {
+            mHomeHandle.setPassWindowBlurEnabledCompat(true)
+        }
+        blurPrepared = true
+    }
+
+    private fun clearBlurState() {
+        val hadBlur = blurPrepared || currBlurRadius != 0 || lastBlurRadius != 0
+        currBlurRadius = 0
+        if (!hadBlur) return
+        lastBlurRadius = 0
+        blurPrepared = false
+        if (!::mHomeHandle.isInitialized) return
+        mHomeHandle.setMiBackgroundBlurRadius(0)
+        mHomeHandle.setMiBackgroundBlurModeCompat(0)
+        mHomeHandle.setMiViewBlurMode(0)
+        mHomeHandle.setPassWindowBlurEnabledCompat(false)
+    }
+
     /**
      * 透明/模糊动画结束时的持久监听：半径为 0 时清除模糊模式。
      * 只注册一次（不随每次动画 remove/re-add），避免动画被打断后清理回调丢失。
@@ -516,7 +740,7 @@ class HomeHandleHooker(
         override fun onAnimationEnd(animation: Animator) {
             runCatching {
                 if (!::mHomeHandle.isInitialized) return@runCatching
-                if (blurActive && currBlurRadius == 0) {
+                if (blurActive && currentOrientation == 0 && currBlurRadius == 0) {
                     mHomeHandle.setMiBackgroundBlurModeCompat(0)
                 }
             }
@@ -534,51 +758,39 @@ class HomeHandleHooker(
         if (!handleSupported || !::mHomeHandle.isInitialized) return
         ensureAlphaAnimator()
         // 先清掉待执行的延迟启动，避免 end() 同步触发旧回调相互覆盖
-        mHandler?.removeCallbacks(opacityHomeHandleRunnable)
+        handler.removeCallbacks(opacityHomeHandleRunnable)
         if (alphaAnimator.isRunning) alphaAnimator.end()
+
+        clearBlurState()
+        applyColorAlpha(false)
 
         alphaAnimator.duration = duration
         alphaAnimator.setFloatValues(mHomeHandle.alpha, to)
-
-        if (currBlurRadius != 0) {
-            currBlurRadius = 0
-            mHomeHandle.setMiBackgroundBlurRadius(currBlurRadius)
-            mHomeHandle.setMiBackgroundBlurModeCompat(0)
-        }
         // 用固定的直接透明度监听替换（先清空避免每次调用都叠加 update listener）
         alphaAnimator.removeAllUpdateListeners()
         alphaAnimator.addUpdateListener(directAlphaUpdateListener)
         alphaAnimator.start()
     }
 
-    /** opacityTo 专用：直接写 alpha（不累加，单实例复用） */
-    private val directAlphaUpdateListener = ValueAnimator.AnimatorUpdateListener {
-        runCatching {
-            if (::mHomeHandle.isInitialized) mHomeHandle.alpha = it.animatedValue as Float
-        }
-    }
-
     private fun opacityHomeHandle(type: HomeHandleState) {
         if (!handleSupported || !::mHomeHandle.isInitialized) return
-        var notStart = false
-        updateSettings()
+        updateSettings(notifyRest = false)
+        val snapshot = settingsSnapshot ?: return
+        val setting = snapshot.settings(type)
+        val alphaBefore = mHomeHandle.alpha
 
         ensureAlphaAnimator()
-        alphaAnimator.addUpdateListener(doOnOpacityUpdate)
 
         if (forceAlphaAtHome && blurActive && type == HomeHandleState.HOME) {
             // 桌面下强制使用透明度动画
-            opacityTo(1 - (onHomeSettings.transDegree.toFloat() / 100), onHomeSettings.alphaAnimDuration)
-            animateZoomTo(onHomeSettings.scaleX, onHomeSettings.scaleY, onHomeSettings.scaleAnimDuration)
+            opacityTo(1f - setting.transDegree / 100f, setting.alphaAnimDuration)
+            animateZoomTo(setting.scaleX, setting.scaleY, setting.scaleAnimDuration)
             return
         }
 
-        // 常规路径固定使用 doOnOpacityUpdate（先清空，防止 opacityTo 残留或重复叠加）
-        alphaAnimator.removeAllUpdateListeners()
-        alphaAnimator.addUpdateListener(doOnOpacityUpdate)
-
+        handler.removeCallbacks(opacityHomeHandleRunnable)
         if (alphaAnimator.isRunning) {
-            // 终止现有动画后按当前值重新发起（不清理监听，blurEndListener 需持久保留）
+            // 终止现有动画后按当前值重新发起（不清理 AnimatorListener，blurEndListener 需持久保留）
             if (type == HomeHandleState.HOME) {
                 alphaAnimator.cancel()
             } else {
@@ -587,101 +799,48 @@ class HomeHandleHooker(
         }
 
         val duration = when {
-            type == HomeHandleState.HOME
-                // 普通或按下到桌面
-            -> onHomeSettings.alphaAnimDuration
-
-            type == HomeHandleState.NORMAL && mHomeHandle.alpha != 0f
-                // 按下到普通
-            -> normalSettings.alphaAnimDuration * 2
-
-            type == HomeHandleState.NORMAL
-                // 桌面到普通
-            -> normalSettings.alphaAnimDuration
-
-            else
-                // 普通到按下
-            -> pressedSettings.alphaAnimDuration
+            type == HomeHandleState.HOME -> snapshot.home.alphaAnimDuration
+            type == HomeHandleState.NORMAL && alphaBefore != 0f -> snapshot.normal.alphaAnimDuration * 2
+            type == HomeHandleState.NORMAL -> snapshot.normal.alphaAnimDuration
+            else -> snapshot.pressed.alphaAnimDuration
         }
 
-        if (blurActive) {
-            if (mHomeHandle.getMiBackgroundBlurModeCompat() == 0 && orientation == 0) {
-                mHomeHandle.alpha = 1f
-                mHomeHandle.setMiBackgroundBlurModeCompat(1)
-                mHomeHandle.setMiViewBlurMode(2)
-                mHomeHandle.setMiBackgroundBlurRadius(normalSettings.transDegree)
-                mHomeHandle.setPassWindowBlurEnabledCompat(true)
-            }
-
-            if (mDarkColor != -1 && mLightColor != -1 && mDarkColor != 0x55) {
-                mDarkColor = Color.argb(0x55, Color.red(mDarkColor), Color.green(mDarkColor), Color.blue(mDarkColor))
-                mLightColor = Color.argb(0x77, Color.red(mLightColor), Color.green(mLightColor), Color.blue(mLightColor))
-            }
+        // 横屏不支持模糊时改用透明度，避免 alpha 停留在 0 导致透明且无法点击
+        val effectiveBlur = blurActive && currentOrientation == 0
+        val notStart: Boolean
+        if (effectiveBlur) {
+            prepareBlurMode()
+            applyColorAlpha(true)
+            val to = setting.transDegree.toFloat()
+            notStart = currBlurRadius.toFloat() == to
+            alphaAnimator.removeAllUpdateListeners()
+            alphaAnimator.addUpdateListener(blurUpdateListener)
+            alphaAnimator.duration = duration
+            alphaAnimator.setFloatValues(currBlurRadius.toFloat() / 10f, to / 10f)
+            if (notStart) applyBlurRadius(currBlurRadius)
         } else {
-            if (mDarkColor != -1 && mLightColor != -1 && mDarkColor != 0xee) {
-                // 按原始颜色重置透明度
-                mDarkColor = Color.argb(0xee, Color.red(mDarkColor), Color.green(mDarkColor), Color.blue(mDarkColor))
-                mLightColor = Color.argb(0xdd, Color.red(mLightColor), Color.green(mLightColor), Color.blue(mLightColor))
-            }
-            if (handleMiBlurSupported && mHomeHandle.getPassWindowBlurEnabled()) {
-                mHomeHandle.setMiBackgroundBlurRadius(0)
-                mHomeHandle.setPassWindowBlurEnabledCompat(false)
-            }
+            clearBlurState()
+            applyColorAlpha(false)
+            val to = 1f - setting.transDegree / 100f
+            notStart = mHomeHandle.alpha == to
+            alphaAnimator.removeAllUpdateListeners()
+            alphaAnimator.addUpdateListener(directAlphaUpdateListener)
+            alphaAnimator.duration = duration
+            alphaAnimator.setFloatValues(mHomeHandle.alpha, to)
         }
-
-        if (blurActive) {
-            val to = when (type) {
-                HomeHandleState.HOME -> onHomeSettings.transDegree.toFloat()
-                HomeHandleState.NORMAL -> normalSettings.transDegree.toFloat()
-                else -> pressedSettings.transDegree.toFloat()
-            }
-            if (currBlurRadius.toFloat() == to) notStart = true
-
-            alphaAnimator.setFloatValues(
-                currBlurRadius.toFloat() / 10,
-                to / 10
-            )
-        } else {
-            // 普通透明度动画
-            val to = when (type) {
-                HomeHandleState.HOME -> 1 - (onHomeSettings.transDegree.toFloat() / 100)
-                HomeHandleState.NORMAL -> 1 - (normalSettings.transDegree.toFloat() / 100)
-                else -> 1 - (pressedSettings.transDegree.toFloat() / 100)
-            }
-            if (mHomeHandle.alpha == to) notStart = true
-            alphaAnimator.setFloatValues(
-                mHomeHandle.alpha,
-                to
-            )
-        }
-        alphaAnimator.duration = duration
 
         if (!notStart) {
-            mHandler?.removeCallbacks(opacityHomeHandleRunnable)
-            mHandler?.post(opacityHomeHandleRunnable)
+            handler.post(opacityHomeHandleRunnable)
         }
 
-        when (type) {
-            HomeHandleState.NORMAL -> animateZoomTo(
-                normalSettings.scaleX,
-                normalSettings.scaleY,
-                normalSettings.scaleAnimDuration
-            )
-            HomeHandleState.HOME -> animateZoomTo(
-                onHomeSettings.scaleX,
-                onHomeSettings.scaleY,
-                onHomeSettings.scaleAnimDuration
-            )
-            else -> animateZoomTo(
-                pressedSettings.scaleX,
-                pressedSettings.scaleY,
-                pressedSettings.scaleAnimDuration
-            )
-        }
+        animateZoomTo(setting.scaleX, setting.scaleY, setting.scaleAnimDuration)
     }
 
     private fun leaveHome() {
         if (!animEnabled) return
+        // 手势未抬起（长按/拖动中）时保持按下态，由 UP 按最新的 mIsInHome 决定回弹目标；
+        // 否则前台切换会在按压中途把小白条带动画地拉回默认状态
+        if (motionTriggered) return
         opacityHomeHandle(HomeHandleState.NORMAL)
         animateHomeHandleXYToNormal(HomeHandleState.NORMAL)
     }
@@ -696,79 +855,123 @@ class HomeHandleHooker(
     }
 
     private fun onHomeBlurChanged(active: Boolean) {
-        if (!blurActive || !::mHomeHandle.isInitialized) return
+        if (!handleSupported || !blurActive || !::mHomeHandle.isInitialized) return
+        if (currentOrientation != 0 || (forceAlphaAtHome && mIsInHome)) {
+            clearBlurState()
+            return
+        }
 
         val mode = if (active) 0 else 1
         if (mHomeHandle.getMiBackgroundBlurModeCompat() == mode) return
 
         mHomeHandle.setMiBackgroundBlurModeCompat(mode)
+        if (mode == 1) blurPrepared = true
     }
 
     /* ---------------------------------- 输入事件 ---------------------------------- */
 
     private fun onInputEvent(inputEvent: InputEvent) {
         if (inputEvent !is MotionEvent) return
-        // 高频路径：只处理 DOWN / UP / CANCEL，以及触摸跟踪中的 MOVE，其余直接丢弃，
+        // 高频路径：只处理 DOWN / UP / CANCEL，以及按压会话中的 MOVE，其余直接丢弃，
         // 不做对象拷贝与主线程入队。actionMasked/x/y 在回调线程内同步读取
         //（回调返回前事件对象有效），此后系统会回收原始事件，因此只把标量值带到主线程。
         val action = inputEvent.actionMasked
+        var eventDownSerial = 0L
         when (action) {
-            MotionEvent.ACTION_DOWN -> touchTracking = true
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> touchTracking = false
+            MotionEvent.ACTION_DOWN -> {
+                touchTracking = true
+                eventDownSerial = downSerial.incrementAndGet()
+            }
+
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                touchTracking = false
+            }
         }
-        // MOVE 用分发线程自己的 touchTracking 判定（不读主线程的 motionTriggered），
-        // 避免 DOWN 尚未在主线程处理时首段 MOVE 被丢弃导致跟手跳变
+        // MOVE 仅在已确认处于拖动会话，或 DOWN 尚未被主线程处理时放行；
+        // 其他场景（如全屏滑动）在分发线程直接丢弃，避免每帧入队主线程。
         val shouldPass = when (action) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> true
-            MotionEvent.ACTION_MOVE -> touchTracking && followMoveEnabled
+            MotionEvent.ACTION_MOVE -> touchTracking && followMoveEnabled &&
+                (motionTriggered || downSerial.get() != processedDownSerial)
+
             else -> false
         }
         if (!shouldPass) return
         val x = inputEvent.x
         val y = inputEvent.y
-        val eventTime = inputEvent.eventTime
-        val handler = mHandler ?: return
-        handler.post { runCatching { processInputEvent(action, x, y, eventTime) } }
+        handler.post { runCatching { processInputEvent(action, x, y, eventDownSerial) } }
     }
 
-    private fun processInputEvent(action: Int, x: Float, y: Float, eventTime: Long) {
+    private fun scheduleCancelWatchdog() {
+        handler.removeCallbacks(cancelWatchdog)
+        handler.postDelayed(
+            cancelWatchdog,
+            ViewConfiguration.getLongPressTimeout().toLong() + 300L,
+        )
+    }
+
+    private fun clearCancelWatchdog() {
+        mHandler?.removeCallbacks(cancelWatchdog)
+    }
+
+    private fun processInputEvent(action: Int, x: Float, y: Float, eventDownSerial: Long = 0L) {
+        if (action == MotionEvent.ACTION_DOWN) processedDownSerial = eventDownSerial
         if (!handleSupported || !::mHomeHandle.isInitialized) return
         // 运行时关闭「小白条动画」后不再响应按压/跟手（Hook 已安装但行为关闭）
         if (!animEnabled) {
-            if (action == MotionEvent.ACTION_DOWN) motionTriggered = false
+            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP ||
+                action == MotionEvent.ACTION_CANCEL
+            ) {
+                motionTriggered = false
+                clearCancelWatchdog()
+            }
             return
         }
         // 非拖动会话的 MOVE 在入口直接丢弃，避免全屏滑动时每帧计算触发区
         if (action == MotionEvent.ACTION_MOVE && !motionTriggered) return
+
+        val orientationNow = currentOrientation
+        val effectiveBlur = blurActive && orientationNow == 0
         if (action == MotionEvent.ACTION_DOWN
-            && (mHomeHandle.alpha == 0f || mHomeHandle.scaleX <= 0f || mHomeHandle.scaleY <= 0f
-                    || (mHomeHandle.windowVisibility != View.VISIBLE))
+            && (mHomeHandle.alpha == 0f
+                    || (blurPrepared && effectiveBlur && currBlurRadius == 0)
+                    || mHomeHandle.scaleX <= 0f
+                    || mHomeHandle.scaleY <= 0f
+                    || mHomeHandle.windowVisibility != View.VISIBLE)
         ) {
-            // 小白条透明时丢弃事件，同时清理可能残留的旧会话
+            // 小白条透明/无模糊半径时丢弃事件，同时清理可能残留的旧会话
             motionTriggered = false
+            clearCancelWatchdog()
             return
         }
 
         // 只有 DOWN 或非增强竖屏 MOVE 需要判定触发区；增强 MOVE / UP 不依赖，
         // 避免拖动时每帧做无谓的屏幕信息读取
         val needArea = action == MotionEvent.ACTION_DOWN ||
-            (action == MotionEvent.ACTION_MOVE && orientation == 0 && !boostModeEnabled)
+            (action == MotionEvent.ACTION_MOVE && orientationNow == 0 && !boostModeEnabled)
         var isNavigationBarArea = false
         if (needArea) {
             val ctx = mContext ?: return
             val screenRealHeight = getScreenRealHeight(ctx)
             val screenHeight = getScreenHeight(ctx)
-            // 触发区：统一为 1.55×原始栏高——修改导航栏窗口高度不影响
+            // 触发区：统一为 1.55×当前原始栏高——修改导航栏窗口高度不影响
             // 切换到多任务界面的触发范围，故增强与非增强保持一致
-            val triggerHeight = origBarHeight * 1.55f
-            isNavigationBarArea =
-                if (!isAboveU && screenRealHeight - screenHeight > 1) {
+            val baseBarHeight = if (orientationNow != 0 && barHeight > 0) {
+                barHeight
+            } else {
+                effectiveOriginalBarHeight(ctx)
+            }
+            val triggerHeight = baseBarHeight * 1.55f
+            isNavigationBarArea = when {
+                triggerHeight <= 0f || screenRealHeight <= 0 -> false
+                !isAboveU && screenHeight > 0 && screenRealHeight - screenHeight > 1 ->
                     y > screenHeight
-                } else {
-                    // U 以上：真实高度 - 触发区高度更准确
-                    y > screenRealHeight - triggerHeight
-                }
+                // U 以上：真实高度 - 触发区高度更准确
+                else -> y > screenRealHeight - triggerHeight
+            }
         }
+
+        if (action == MotionEvent.ACTION_DOWN) clearCancelWatchdog()
 
         if (isNavigationBarArea && action == MotionEvent.ACTION_DOWN) {
             if (!mIsInHome || mHomeHandle.alpha != 0f) {
@@ -777,177 +980,218 @@ class HomeHandleHooker(
             }
             baseX = x
             baseY = y
-            downEventTime = eventTime
             motionTriggered = true
         } else if (action == MotionEvent.ACTION_DOWN) {
-            // 新触摸落在导航栏外：清理可能残留的旧拖动会话，避免用过期基准乱写位移
-            motionTriggered = false
+            // 新触摸落在导航栏外：结束可能残留的旧会话并恢复静止状态
+            if (motionTriggered) {
+                motionTriggered = false
+                clearCancelWatchdog()
+                val eventType = if (!mIsInHome) HomeHandleState.NORMAL else HomeHandleState.HOME
+                opacityHomeHandle(eventType)
+                animateHomeHandleXYToNormal(eventType)
+            }
         }
 
         // 跟手位移（基于 MIUI Extra）：
         // 竖屏非增强：仅在导航栏区域内跟 Y（系数 0.15，活动范围 ±2×原始栏高）
         if (isNavigationBarArea && action == MotionEvent.ACTION_MOVE && motionTriggered &&
-            followMoveEnabled && !boostModeEnabled && orientation == 0
+            followMoveEnabled && !boostModeEnabled && orientationNow == 0
         ) {
             val offsetNeeded = -(baseY - y) * 0.15f + yOffset
-            if (abs(offsetNeeded) < barHeight * 2 - 6) {
+            val baseBarHeight = if (origBarHeight > 0) origBarHeight else barHeight
+            if (abs(offsetNeeded) < baseBarHeight * 2 - 6) {
                 mHomeHandle.translationY = offsetNeeded
             }
         }
 
         if (action == MotionEvent.ACTION_MOVE && motionTriggered && followMoveEnabled) {
             cancelHomeHandleXYAnim()
-            if (boostModeEnabled && orientation == 0) {
+            if (boostModeEnabled && orientationNow == 0) {
                 // 增强模式：活动范围限制在加高窗口内以保证完整显示，
                 // 向上可用到窗口顶部，向下不超过屏幕底边
                 val offsetNeeded = -(baseY - y) * 0.2f + yOffset
-                val minY = yOffset - (barHeight - origBarHeight)
-                val maxY = yOffset + origBarHeight / 2f
-                mHomeHandle.translationY = offsetNeeded.coerceIn(minY, maxY)
-            } else if (orientation != 0) {
+                val availableUp = (barHeight - origBarHeight).coerceAtLeast(0)
+                val minY = yOffset - availableUp
+                val maxY = yOffset + origBarHeight.coerceAtLeast(0) / 2f
+                if (minY <= maxY) {
+                    mHomeHandle.translationY = offsetNeeded.coerceIn(minY, maxY)
+                }
+            } else if (orientationNow != 0) {
                 // 横屏小幅跟 Y
                 val offsetNeeded = -(baseY - y) * 0.02f + yOffset
-                if (abs(offsetNeeded) < barHeight / 2 + 6) {
+                val baseBarHeight = if (origBarHeight > 0) origBarHeight else barHeight
+                if (abs(offsetNeeded) < baseBarHeight / 2 + 6) {
                     mHomeHandle.translationY = offsetNeeded
                 }
             }
             mHomeHandle.translationX = -(baseX - x) * 0.2f
         }
 
-        if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) && motionTriggered) {
-            // 长按场景系统会在长按超时后发 CANCEL，此时应保持按下态直到手指抬起；
-            // 若 CANCEL 在长按时长之前到达（多指 / 窗口抢占等真取消），则正常回弹
-            if (action == MotionEvent.ACTION_CANCEL &&
-                eventTime - downEventTime >= ViewConfiguration.getLongPressTimeout()
-            ) {
-                return
+        // 长按 / 系统接管手势时系统会发 ACTION_CANCEL：此时手指仍按着，保持按下态，
+        // 直到真正的 ACTION_UP 或下一次 DOWN 才恢复；无后续 UP 时由 watchdog 自动回弹
+        if (action == MotionEvent.ACTION_CANCEL) {
+            if (motionTriggered) scheduleCancelWatchdog()
+            return
+        }
+
+        if (action == MotionEvent.ACTION_UP) {
+            clearCancelWatchdog()
+            if (motionTriggered) {
+                motionTriggered = false
+                val eventType = if (!mIsInHome) HomeHandleState.NORMAL else HomeHandleState.HOME
+                opacityHomeHandle(eventType)
+                animateHomeHandleXYToNormal(eventType)
             }
-            val eventType = if (!mIsInHome) HomeHandleState.NORMAL else HomeHandleState.HOME
-            opacityHomeHandle(eventType)
-            animateHomeHandleXYToNormal(eventType)
-            motionTriggered = false
         }
     }
 
     private fun onUserPresent() {
         val observer = topActivityObserver ?: return
-        val currentTopActivity = observer.getObjectFieldCompat("mTopActivity") as? ComponentName ?: return
+        val currentTopActivity = runCatching {
+            observer.getObjectFieldCompat("mTopActivity") as? ComponentName
+        }.onFailure {
+            logErrorOnce("onUserPresent", "onUserPresent read top activity failed", it)
+        }.getOrNull() ?: return
 
-        if (currentTopActivity.packageName == "com.miui.home") {
-            runOnMain {
-                mIsInHome = true
-                enterHome()
-            }
+        val inHome = currentTopActivity.packageName == "com.miui.home"
+        runOnMain {
+            mIsInHome = inHome
+            if (inHome) enterHome() else leaveHome()
         }
     }
 
     /* ----------------------------------- Hook ----------------------------------- */
 
     @SuppressLint("DiscouragedApi")
-    private fun hookNavigationBarInflaterView() {
+    private fun hookInflaterCreateView() {
         val clazz = Class.forName(NAVIGATION_BAR_INFLATER_VIEW, false, classLoader)
-
-        if (!isAboveU) {
-            module.hook(
-                clazz.getDeclaredMethod(
-                    "createView",
-                    String::class.java,
-                    ViewGroup::class.java,
-                    android.view.LayoutInflater::class.java
-                )
-            ).intercept { chain ->
-                val result = chain.proceed()
-                runCatching {
-                    val str = chain.getArg(0) as? String ?: return@runCatching
-                    if ("home_handle" == extractButton(str)) {
-                        mHomeHandleId = (result as? View)?.id ?: -1
-                    }
+        module.hook(
+            clazz.getDeclaredMethod(
+                "createView",
+                String::class.java,
+                ViewGroup::class.java,
+                android.view.LayoutInflater::class.java
+            )
+        ).intercept { chain ->
+            val result = chain.proceed()
+            try {
+                val str = chain.getArg(0) as? String
+                if (str != null && "home_handle" == extractButton(str)) {
+                    mHomeHandleId = (result as? View)?.id ?: -1
                 }
-                result
+            } catch (e: Exception) {
+                logErrorOnce("inflaterCreateView", "createView hook failed", e)
             }
+            result
         }
+    }
 
+    private fun hookInflaterConstructor() {
+        val clazz = Class.forName(NAVIGATION_BAR_INFLATER_VIEW, false, classLoader)
         module.hook(clazz.getDeclaredConstructor(Context::class.java, android.util.AttributeSet::class.java))
             .intercept { chain ->
                 chain.proceed()
-                runCatching {
-                    mContext = chain.getArg(0) as Context
-                    if (mHandler == null) {
-                        mHandler = Handler(Looper.getMainLooper())
-                    }
-
-                    // 输入监听初始化失败时只禁用动画，避免异常冒泡导致 SystemUI 崩溃
-                    runCatching {
-                        ChenInputEventDispatcher.init(mContext!!, classLoader)
-                    }.onFailure {
-                        module.log(
-                            Log.ERROR,
-                            MainHook.TAG,
-                            "Failed to init input dispatcher, home handle animation disabled",
-                            it
-                        )
-                    }
-
-                    // 只注册一次输入监听（导航栏重建时不再重复添加）
-                    if (ChenInputEventDispatcher.isInited() && inputEventListener == null) {
-                        val listener: (InputEvent) -> Unit = { event -> onInputEvent(event) }
-                        inputEventListener = listener
-                        ChenInputEventDispatcher.registerInputEventListener(listener)
-                        module.log(Log.INFO, MainHook.TAG, "ChenInputEventDispatcher registered!")
-                    }
-
-                    // 只注册一次广播接收器；Android 14+ 必须显式指定导出标志
-                    if (broadcastReceiver == null) {
-                        val eventListener = object : BroadcastReceiver() {
-                            override fun onReceive(context: Context?, intent: Intent?) {
-                                runCatching {
-                                    when (intent?.action) {
-                                        Intent.ACTION_USER_PRESENT -> onUserPresent()
-                                        "chen.action.home.blur.state.switched" ->
-                                            onHomeBlurChanged(intent.getBooleanExtra("active", false))
-
-                                        ACTION_CONFIG_CHANGED -> settingsDirty = true
-                                    }
-                                }
-                            }
-                        }
-                        broadcastReceiver = eventListener
-
-                        val eventFilter = IntentFilter("chen.action.home.blur.state.switched")
-                        eventFilter.addAction(Intent.ACTION_USER_PRESENT)
-                        eventFilter.addAction(ACTION_CONFIG_CHANGED)
-                        runCatching {
-                            ContextCompat.registerReceiver(
-                                mContext!!,
-                                eventListener,
-                                eventFilter,
-                                ContextCompat.RECEIVER_EXPORTED
-                            )
-                        }.onFailure {
-                            module.log(Log.ERROR, MainHook.TAG, "registerReceiver failed", it)
-                        }
-                    }
-
+                try {
+                    val ctx = chain.getArg(0) as? Context
+                    if (ctx != null) ensureRuntimeHooks(ctx)
                     updateSettings(true)
-                }.onFailure {
-                    module.log(Log.ERROR, MainHook.TAG, "NavigationBarInflaterView constructor hook failed", it)
+                } catch (e: Exception) {
+                    logErrorOnce(
+                        "inflaterConstructor",
+                        "NavigationBarInflaterView constructor hook failed",
+                        e
+                    )
                 }
                 null
             }
+    }
 
+    @Synchronized
+    private fun ensureRuntimeHooks(context: Context) {
+        val appContext = context.applicationContext ?: context
+        mContext = appContext
+        if (mHandler == null) {
+            mHandler = Handler(Looper.getMainLooper())
+        }
+
+        // 输入监听初始化失败时只降级动画；下次导航栏重建时可重试
+        if (inputEventListener == null) {
+            try {
+                ChenInputEventDispatcher.init(appContext, classLoader)
+            } catch (e: Exception) {
+                logErrorOnce(
+                    "initInputDispatcher",
+                    "Failed to init input dispatcher, home handle animation disabled",
+                    e
+                )
+            }
+            if (ChenInputEventDispatcher.isInited()) {
+                val listener: (InputEvent) -> Unit = { event -> onInputEvent(event) }
+                inputEventListener = listener
+                ChenInputEventDispatcher.registerInputEventListener(listener)
+                module.log(Log.INFO, MainHook.TAG, "ChenInputEventDispatcher registered!")
+            }
+        }
+
+        // 只注册一次广播接收器；Android 14+ 必须显式指定导出标志。
+        // 注册成功后才保存引用，失败时允许下次重建导航栏重试。
+        if (broadcastReceiver == null) {
+            val eventListener = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    try {
+                        when (intent?.action) {
+                            Intent.ACTION_USER_PRESENT -> onUserPresent()
+                            "chen.action.home.blur.state.switched" ->
+                                onHomeBlurChanged(intent.getBooleanExtra("active", false))
+
+                            ACTION_CONFIG_CHANGED -> refreshFromConfigBroadcast()
+                        }
+                    } catch (e: Exception) {
+                        logErrorOnce("broadcastReceiver", "broadcast handling failed", e)
+                    }
+                }
+            }
+            val eventFilter = IntentFilter("chen.action.home.blur.state.switched")
+            eventFilter.addAction(Intent.ACTION_USER_PRESENT)
+            eventFilter.addAction(ACTION_CONFIG_CHANGED)
+            val registered = runCatching {
+                ContextCompat.registerReceiver(
+                    appContext,
+                    eventListener,
+                    eventFilter,
+                    ContextCompat.RECEIVER_EXPORTED
+                )
+            }.onFailure {
+                logErrorOnce("registerReceiver", "registerReceiver failed", it)
+            }.isSuccess
+            if (registered) {
+                broadcastReceiver = eventListener
+            }
+        }
+    }
+
+    @SuppressLint("DiscouragedApi")
+    private fun hookInflaterInflateLayout() {
+        val clazz = Class.forName(NAVIGATION_BAR_INFLATER_VIEW, false, classLoader)
         module.hook(clazz.getDeclaredMethod("inflateLayout", String::class.java)).intercept { chain ->
             val result = chain.proceed()
-            runCatching {
+            try {
+                val ctx = mContext ?: (chain.thisObject as? View)?.context
+                if (ctx != null) ensureRuntimeHooks(ctx)
+
                 // 初始化小白条状态
                 val mHorizontal = chain.thisObject.getObjectFieldCompat("mHorizontal") as? FrameLayout
                 if (mHorizontal == null) {
                     handleSupported = false
                     return@intercept result
                 }
-                if (isAboveU && mHomeHandleId == -1) {
-                    val ctx = mContext
+                if (mHomeHandleId == -1) {
                     if (ctx != null) {
-                        mHomeHandleId = ctx.resources.getIdentifier("home_handle", "id", ctx.packageName)
+                        mHomeHandleId = ctx.resources.getIdentifier(
+                            "home_handle",
+                            "id",
+                            ctx.packageName
+                        )
                     }
                 }
 
@@ -958,54 +1202,68 @@ class HomeHandleHooker(
                     handleSupported = false
                     if (!virtualModeToastShown) {
                         virtualModeToastShown = true
-                        Toast.makeText(
-                            mContext,
-                            "MIUINavBar: home handle animation is not supported in current navigation mode",
-                            Toast.LENGTH_LONG
-                        ).show()
+                        if (ctx != null) {
+                            Toast.makeText(ctx, unsupportedModeMessage(ctx), Toast.LENGTH_LONG).show()
+                        }
                     }
                     return@intercept result
                 }
+                val handleChanged = !::mHomeHandle.isInitialized || mHomeHandle !== handle
                 handleSupported = true
                 mHomeHandle = handle
                 handleMiBlurSupported = runCatching { handle.isSupportMiBlur() }.getOrDefault(false)
-
-                // 窗口加高 / 重建导致布局变化后重新校准增强模式的静止位置
-                handle.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-                    recalibrateIfBoost()
+                if (handleChanged) {
+                    currBlurRadius = 0
+                    lastBlurRadius = 0
+                    blurPrepared = false
                 }
 
-                // 动画到预设值
+                // 按 handle 去重布局监听，重建导航栏时不重复添加
+                if (layoutListenerTarget !== handle) {
+                    layoutListenerTarget?.removeOnLayoutChangeListener(layoutChangeListener)
+                    handle.addOnLayoutChangeListener(layoutChangeListener)
+                    layoutListenerTarget = handle
+                }
+
+                // 模糊模式保持 alpha=1（模糊半径负责透明度），避免桌面态透明到 0 无法点击
                 if (blurActive) {
-                    // 模糊模式
-                    mHomeHandle.alpha = if (mIsInHome) 0f else 1f
+                    mHomeHandle.alpha = 1f
                 }
 
                 updateSettings(true)
 
-                // 异步执行：按当前所在界面选择目标状态（桌面状态不应被拉回 NORMAL）
-                mHandler?.post {
+                // 异步执行：按当前状态选择目标（桌面状态不应被拉回 NORMAL；
+                // 正在按压/拖动会话中系统重建了导航栏 View 时，保持按下态不重置）
+                handler.post {
                     runCatching {
-                        if (!handleSupported) return@runCatching
-                        val state = if (mIsInHome) HomeHandleState.HOME else HomeHandleState.NORMAL
+                        if (!handleSupported || !::mHomeHandle.isInitialized) return@runCatching
+                        val state = when {
+                            motionTriggered -> HomeHandleState.PRESSED
+                            mIsInHome -> HomeHandleState.HOME
+                            else -> HomeHandleState.NORMAL
+                        }
                         opacityHomeHandle(state)
                         animateHomeHandleXYToNormal(state)
-                        animateZoomTo(
-                            if (state == HomeHandleState.HOME) onHomeSettings.scaleX else normalSettings.scaleX,
-                            if (state == HomeHandleState.HOME) onHomeSettings.scaleY else normalSettings.scaleY,
-                            if (state == HomeHandleState.HOME) {
-                                onHomeSettings.scaleAnimDuration
-                            } else {
-                                normalSettings.scaleAnimDuration
-                            }
-                        )
+                        val setting = (settingsSnapshot ?: return@runCatching).settings(state)
+                        animateZoomTo(setting.scaleX, setting.scaleY, setting.scaleAnimDuration)
+                    }.onFailure {
+                        logErrorOnce("inflateLayoutPost", "inflateLayout post animate failed", it)
                     }
                 }
-            }.onFailure {
+            } catch (e: Exception) {
                 handleSupported = false
-                module.log(Log.ERROR, MainHook.TAG, "inflateLayout hook failed", it)
+                logErrorOnce("inflateLayout", "inflateLayout hook failed", e)
             }
             result
+        }
+    }
+
+    private fun unsupportedModeMessage(context: Context): String {
+        val locale = context.resources.configuration.locales.get(0)
+        return if (locale.language == "zh") {
+            "MIUINavBar：当前导航模式下不支持小白条动画"
+        } else {
+            "MIUINavBar: Home handle animation is not supported in the current navigation mode"
         }
     }
 
@@ -1014,28 +1272,46 @@ class HomeHandleHooker(
 
         module.hook(clazz.getDeclaredMethod("getBarLayoutParamsForRotation", java.lang.Integer.TYPE))
             .intercept { chain ->
-                val result = chain.proceed() as WindowManager.LayoutParams
-                val orientationFor = chain.getArg(0) as Int
+                val resultAny = chain.proceed()
+                val result = resultAny as? WindowManager.LayoutParams
+                    ?: return@intercept resultAny
+                val orientationFor = chain.getArg(0) as? Int ?: currentOrientation
+                var heightBeforeBoost = 0
                 var heightDoubled = false
-                runCatching {
+                try {
                     if (chain.thisObject.getIntFieldCompat("mNavBarMode") != 2) {
-                        // 仅还原曾由增强模式加倍的高度，避免把当前模式（如三键栏）的真实高度覆盖
-                        if (origBarHeight > 0 && result.height == origBarHeight * 2) {
+                        // 仅还原确实由增强模式加倍过的同一个 LP 对象，避免把三键栏真实高度误减半
+                        if (doubledLayoutParams.remove(result) &&
+                            origBarHeight > 0 && result.height == origBarHeight * 2
+                        ) {
                             result.height = origBarHeight
                         }
                         return@intercept result
                     }
 
-                    if (orientationFor == 0) {
+                    val wasDoubled = result in doubledLayoutParams
+                    if (!wasDoubled && orientationFor == 0 && result.height > 0) {
                         origBarHeight = result.height
                     }
 
                     updateSettings()
 
-                    // 增强模式：窗口高度 ×2，insets 分离由下方分支处理
-                    if (boostModeEnabled && orientationFor == 0) {
+                    // 同一个 ROM 若复用 LayoutParams，避免重复加倍；关闭增强时还原已加倍对象。
+                    val wantBoost = boostModeEnabled && orientationFor == 0 && result.height > 0
+                    if (wasDoubled && !wantBoost &&
+                        origBarHeight > 0 && result.height == origBarHeight * 2
+                    ) {
+                        result.height = origBarHeight
+                        doubledLayoutParams.remove(result)
+                    }
+
+                    // 增强模式：窗口高度 ×2；noSpace 恒为 true（动画依赖沉浸开关），
+                    // inset 由下方 noSpace 分支统一处理
+                    if (result !in doubledLayoutParams && wantBoost) {
+                        heightBeforeBoost = result.height
                         result.height *= 2
                         heightDoubled = true
+                        doubledLayoutParams.add(result)
                     }
 
                     lateinit var inset: Insets
@@ -1062,22 +1338,6 @@ class HomeHandleHooker(
                             val moved = if (boostModeEnabled) origBarHeight else result.height
                             Insets.of(inset.left, moved, inset.right, 0)
                         }
-                    } else if (boostModeEnabled && orientationFor == 0) {
-                        // 窗口加高部分不计入应用可用区 inset，应用仍只预留原始栏高（仅竖屏加高时生效）
-                        inset = if (isAboveU) {
-                            Insets.of(inset.left, inset.top, inset.right, origBarHeight)
-                        } else {
-                            Insets.of(inset.left, result.height - origBarHeight, inset.right, 0)
-                        }
-                    }
-
-                    if (orientationFor == 0) {
-                        barHeight = result.height
-                    }
-
-                    // 窗口高度变化 / 旋转后重新校准静止位置（不在 MOVE 中累加）
-                    if (boostModeEnabled && orientationFor == 0) {
-                        mHandler?.post { recalibrateIfBoost() }
                     }
 
                     // 应用 Inset
@@ -1089,10 +1349,28 @@ class HomeHandleHooker(
                             .invoke(insetsProviderOverride, inset)
                         setFieldValue(result, "providedInsets", insetsProviderArr)
                     }
-                }.onFailure {
+
+                    // 栏高缓存只记录竖屏尺寸：增强模式的拖动范围按
+                    // (barHeight - origBarHeight) 计算，不能被横屏/其他方向的栏高覆盖
+                    if (orientationFor == 0 && result.height > 0) {
+                        barHeight = result.height
+                    }
+
+                    // 窗口高度变化后重新校准增强模式的静止位置（不在 MOVE 中累加）
+                    if (boostModeEnabled && orientationFor == 0) {
+                        handler.post { recalibrateIfBoost() }
+                    }
+                } catch (e: Exception) {
                     // 失败时回滚已加倍的高度，避免窗口高度与 inset 不一致
-                    if (heightDoubled) result.height /= 2
-                    module.log(Log.ERROR, MainHook.TAG, "getBarLayoutParamsForRotation hook failed", it)
+                    if (heightDoubled) {
+                        result.height = heightBeforeBoost
+                        doubledLayoutParams.remove(result)
+                    }
+                    logErrorOnce(
+                        "barLayoutParams",
+                        "getBarLayoutParamsForRotation hook failed",
+                        e
+                    )
                 }
                 result
             }
@@ -1103,14 +1381,38 @@ class HomeHandleHooker(
 
         module.hook(clazz.getDeclaredMethod("repositionNavigationBar", java.lang.Integer.TYPE))
             .intercept { chain ->
-                runCatching {
-                    orientation = chain.getArg(0) as Int
-                    if (blurActive && handleSupported && ::mHomeHandle.isInitialized) {
-                        val mode = if (orientation == 0) 1 else 0
-                        mHomeHandle.setMiBackgroundBlurModeCompat(mode)
+                var newOrientation = currentOrientation
+                var changed = false
+                try {
+                    val raw = chain.getArg(0) as? Int ?: currentOrientation
+                    newOrientation = if (raw == 0) 0 else 1
+                    val previous = currentOrientation
+                    changed = !orientationKnown || previous != newOrientation
+                    orientation = newOrientation
+                    orientationKnown = true
+                } catch (e: Exception) {
+                    logErrorOnce("repositionNavigationBar", "repositionNavigationBar hook failed", e)
+                }
+                val targetOrientation = newOrientation
+                val orientationChanged = changed
+                runOnMain {
+                    if (orientationChanged) invalidateRealSizeCache()
+                    if (handleSupported && ::mHomeHandle.isInitialized) {
+                        if (orientationChanged && animEnabled && !motionTriggered &&
+                            settingsSnapshot != null
+                        ) {
+                            val state = if (mIsInHome) HomeHandleState.HOME else HomeHandleState.NORMAL
+                            opacityHomeHandle(state)
+                            animateHomeHandleXYToNormal(state)
+                        } else if (blurActive) {
+                            if (targetOrientation == 0) {
+                                mHomeHandle.setMiBackgroundBlurModeCompat(1)
+                            } else {
+                                clearBlurState()
+                            }
+                        }
                     }
-                }.onFailure {
-                    module.log(Log.ERROR, MainHook.TAG, "repositionNavigationBar hook failed", it)
+                    recalibrateIfBoost()
                 }
                 chain.proceed()
             }
@@ -1160,7 +1462,7 @@ class HomeHandleHooker(
                     if (inHome) enterHome() else leaveHome()
                 }
             }.onFailure {
-                module.log(Log.ERROR, MainHook.TAG, "topActivity hook failed", it)
+                logErrorOnce("topActivity", "topActivity hook failed", it)
             }
             result
         }
@@ -1170,16 +1472,16 @@ class HomeHandleHooker(
         val clazz = Class.forName(NAVIGATION_HANDLE, false, classLoader)
         module.hook(clazz.getDeclaredMethod("setDarkIntensity", java.lang.Float.TYPE))
             .intercept { chain ->
-                runCatching {
-                    if (mDarkColor == -1) {
-                        mDarkColor = chain.thisObject.getIntFieldCompat("mDarkColor")
-                        mLightColor = chain.thisObject.getIntFieldCompat("mLightColor")
+                try {
+                    val handle = chain.thisObject
+                    if (!hasCapturedBaseColors) {
+                        captureColorsIfNeeded(handle)
                     } else {
-                        chain.thisObject.setIntFieldCompat("mDarkColor", mDarkColor)
-                        chain.thisObject.setIntFieldCompat("mLightColor", mLightColor)
+                        handle.setIntFieldCompat("mDarkColor", mDarkColor)
+                        handle.setIntFieldCompat("mLightColor", mLightColor)
                     }
-                }.onFailure {
-                    module.log(Log.ERROR, MainHook.TAG, "setDarkIntensity hook failed", it)
+                } catch (e: Exception) {
+                    logErrorOnce("setDarkIntensity", "setDarkIntensity hook failed", e)
                 }
                 chain.proceed()
             }
@@ -1197,11 +1499,14 @@ class HomeHandleHooker(
 
         module.hook(applyModeBackground).intercept { chain ->
             var forceZero = false
-            runCatching {
+            try {
                 // 忽略状态栏过渡；运行时关闭沉浸总开关后也不再生效
+                val mode = chain.getArg(0) as? Int
                 forceZero = noSpace &&
-                    !statusBarCls.isInstance(chain.thisObject) &&
-                    (chain.getArg(0) as Int) in 1..4
+                    mode != null && mode in 1..4 &&
+                    !statusBarCls.isInstance(chain.thisObject)
+            } catch (e: Exception) {
+                logErrorOnce("barTransitions", "applyModeBackground pre-check failed", e)
             }
             if (forceZero) {
                 chain.proceed(arrayOf(0, chain.getArg(1)))
@@ -1213,37 +1518,67 @@ class HomeHandleHooker(
 
     /* ---------------------------------- 反射辅助 ---------------------------------- */
 
+    private val loggedErrors = ConcurrentHashMap.newKeySet<String>()
+
+    private fun logErrorOnce(key: String, message: String, throwable: Throwable? = null) {
+        if (loggedErrors.add(key)) {
+            if (throwable != null) {
+                module.log(Log.ERROR, MainHook.TAG, message, throwable)
+            } else {
+                module.log(Log.ERROR, MainHook.TAG, message)
+            }
+        }
+    }
+
     // 反射查找结果缓存：Field/Method 解析（层级遍历 + 访问检查）开销在 setDarkIntensity、
     // insets 处理等中频路径上不可忽略，同一进程内类加载器不变，缓存安全。
-    private val fieldCache = java.util.concurrent.ConcurrentHashMap<Pair<Class<*>, String>, Field>()
+    // 失败结果做负缓存，避免缺失字段/方法在高频回调中反复反射并刷错误日志。
+    private val fieldCache = ConcurrentHashMap<Pair<Class<*>, String>, Field>()
     private val methodCache =
-        java.util.concurrent.ConcurrentHashMap<Triple<Class<*>, String, List<Class<*>>>, java.lang.reflect.Method>()
+        ConcurrentHashMap<Triple<Class<*>, String, List<Class<*>>>, java.lang.reflect.Method>()
+    private val missingFields = ConcurrentHashMap.newKeySet<Pair<Class<*>, String>>()
+    private val missingMethods =
+        ConcurrentHashMap.newKeySet<Triple<Class<*>, String, List<Class<*>>>>()
 
-    private fun findFieldCompat(clazz: Class<*>, name: String): Field =
-        fieldCache.getOrPut(clazz to name) {
-            var c: Class<*>? = clazz
-            while (c != null) {
-                try {
-                    return@getOrPut c.getDeclaredField(name).apply { isAccessible = true }
-                } catch (_: NoSuchFieldException) {
-                    c = c.superclass
-                }
+    private fun findFieldCompat(clazz: Class<*>, name: String): Field {
+        val key = clazz to name
+        fieldCache[key]?.let { return it }
+        if (key in missingFields) throw NoSuchFieldException("${clazz.name}#$name")
+        var c: Class<*>? = clazz
+        while (c != null) {
+            try {
+                val field = c.getDeclaredField(name).apply { isAccessible = true }
+                fieldCache[key] = field
+                return field
+            } catch (_: NoSuchFieldException) {
+                c = c.superclass
             }
-            throw NoSuchFieldException("${clazz.name}#$name")
         }
+        missingFields.add(key)
+        throw NoSuchFieldException("${clazz.name}#$name")
+    }
 
-    private fun findMethodCompat(clazz: Class<*>, name: String, vararg parameterTypes: Class<*>): java.lang.reflect.Method =
-        methodCache.getOrPut(Triple(clazz, name, parameterTypes.toList())) {
-            var c: Class<*>? = clazz
-            while (c != null) {
-                try {
-                    return@getOrPut c.getDeclaredMethod(name, *parameterTypes).apply { isAccessible = true }
-                } catch (_: NoSuchMethodException) {
-                    c = c.superclass
-                }
+    private fun findMethodCompat(
+        clazz: Class<*>,
+        name: String,
+        vararg parameterTypes: Class<*>,
+    ): java.lang.reflect.Method {
+        val key = Triple(clazz, name, parameterTypes.toList())
+        methodCache[key]?.let { return it }
+        if (key in missingMethods) throw NoSuchMethodException("${clazz.name}#$name")
+        var c: Class<*>? = clazz
+        while (c != null) {
+            try {
+                val method = c.getDeclaredMethod(name, *parameterTypes).apply { isAccessible = true }
+                methodCache[key] = method
+                return method
+            } catch (_: NoSuchMethodException) {
+                c = c.superclass
             }
-            throw NoSuchMethodException("${clazz.name}#$name")
         }
+        missingMethods.add(key)
+        throw NoSuchMethodException("${clazz.name}#$name")
+    }
 
     private fun getFieldValue(obj: Any, name: String): Any? =
         findFieldCompat(obj.javaClass, name).get(obj)
@@ -1267,28 +1602,65 @@ class HomeHandleHooker(
         return context.resources?.displayMetrics?.heightPixels ?: 0
     }
 
+    private val realSizeLock = Any()
+
     @Volatile
     private var sRealSizes = arrayOfNulls<Point>(2)
+    private var realSizeCacheKey: String? = null
+
+    private fun invalidateRealSizeCache() {
+        synchronized(realSizeLock) {
+            sRealSizes = arrayOfNulls(2)
+            realSizeCacheKey = null
+        }
+    }
 
     private fun getScreenRealHeight(context: Context): Int {
+        val metrics = context.resources?.displayMetrics
+        val cacheKey = "${context.display.displayId}:" +
+            "${metrics?.widthPixels}x${metrics?.heightPixels}:${metrics?.density}"
         val configOrientation = context.resources?.configuration?.orientation
-        val index = if (configOrientation == 1) 0 else 1
-        var point = sRealSizes[index]
-        if (point == null) {
-            point = runCatching {
-                val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-                @Suppress("DEPRECATION")
-                val display = windowManager.defaultDisplay
-                Point().also {
-                    @Suppress("DEPRECATION")
-                    display.getRealSize(it)
-                }
-            }.getOrNull()
-            if (point != null && point.y > 0) {
-                sRealSizes[index] = point
+        val index = if (configOrientation == Configuration.ORIENTATION_PORTRAIT) 0 else 1
+        synchronized(realSizeLock) {
+            if (realSizeCacheKey != cacheKey) {
+                sRealSizes = arrayOfNulls(2)
+                realSizeCacheKey = cacheKey
             }
+            var point = sRealSizes[index]
+            if (point == null || point.y <= 0) {
+                point = runCatching {
+                    val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                    @Suppress("DEPRECATION")
+                    val display = windowManager.defaultDisplay
+                    Point().also {
+                        @Suppress("DEPRECATION")
+                        display.getRealSize(it)
+                    }
+                }.getOrNull()
+                if (point != null && point.y > 0) {
+                    sRealSizes[index] = point
+                } else {
+                    point = null
+                }
+            }
+            return point?.y ?: 0
         }
-        return point?.y ?: 0
+    }
+
+    /** 原始栏高兜底：hookBarLayoutParams 尚未执行或返回 0 时使用资源尺寸/24dp 估算 */
+    private fun effectiveOriginalBarHeight(context: Context): Int {
+        val current = origBarHeight
+        if (current > 0) return current
+        val cached = fallbackBarHeight
+        if (cached > 0) return cached
+        val value = runCatching {
+            val res = context.resources
+            val id = res.getIdentifier("navigation_bar_height", "dimen", "android")
+            val fromRes = if (id != 0) res.getDimensionPixelSize(id) else 0
+            if (fromRes > 0) fromRes else (24f * res.displayMetrics.density).roundToInt()
+        }.getOrDefault(0)
+        if (value > 0) fallbackBarHeight = value
+        return value
     }
 
     private fun extractButton(str: String): String {

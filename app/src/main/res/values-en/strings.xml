@@ -24,7 +24,7 @@
     <string name="chen_home_handle_follow_move_title">Allow home handle drag-follow</string>
     <string name="chen_home_handle_follow_move_summary">The home handle follows your finger horizontally while dragging</string>
     <string name="chen_home_handle_anim_turbo_mode_title">Home handle animation enhancement</string>
-    <string name="chen_home_handle_anim_turbo_mode_summary">The home handle can move beyond the gesture bar by up to one extra bar height</string>
+    <string name="chen_home_handle_anim_turbo_mode_summary">The home handle can move one extra bar height; restart SystemUI after changing this</string>
 
     <!-- Custom animation -->
     <string name="normal_state_title">Normal</string>
@@ -47,7 +47,9 @@
     <string name="cancel">Cancel</string>
     <string name="nav_back">Back</string>
     <string name="input_value_invalid">Input value invalid!</string>
-    <string name="need_restart_systemui">Restart SystemUI for changes other than animation parameters</string>
+    <string name="config_unavailable">Configuration service unavailable. Enable the module in your Xposed manager and reopen this app.</string>
+    <string name="config_save_failed">Failed to save configuration</string>
+    <string name="need_restart_systemui">Restart SystemUI for changes other than custom animation values</string>
     <string name="restart_systemui">Restart SystemUI</string>
     <string name="restart_systemui_confirm">Restart SystemUI now?</string>
     <string name="hide_launcher_icon">Hide launcher icon</string>
@@ -71,6 +73,8 @@
     <string name="framework_inactive_tips">Activate this module in your Xposed manager and check the SystemUI scope</string>
     <string name="framework_unsupported">Framework version too low</string>
     <string name="framework_unsupported_tips">The current framework API version is unsupported, libXposed API 101 or above is required</string>
+    <string name="framework_checking">Checking root permission</string>
+    <string name="framework_checking_tips">Checking root permission, please wait</string>
     <string name="framework_no_root">Root permission not granted</string>
     <string name="framework_no_root_tips">Home handle animation works; restarting SystemUI requires root</string>
     <string name="module_version">Module version: %1$s</string>

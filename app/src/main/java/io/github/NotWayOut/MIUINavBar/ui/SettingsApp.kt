@@ -19,11 +19,14 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import io.github.NotWayOut.MIUINavBar.App
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -40,6 +43,7 @@ data class SettingsActions(
     val onCreateBackupDocument: (String) -> Unit,
     val onPickDocument: () -> Unit,
     val onHideIconChange: (Boolean) -> Unit,
+    val onSyncLauncherIcon: () -> Unit,
     val onRestartSystemUi: () -> Unit,
 )
 
@@ -74,64 +78,73 @@ fun SettingsApp(actions: SettingsActions) {
 
 @Composable
 private fun AppContent(actions: SettingsActions) {
-    var screen by remember { mutableStateOf(SettingsScreen.Main) }
-    BackHandler(enabled = screen != SettingsScreen.Main || DialogDismissRegistry.hasOpenDialog) {
+    var screen by rememberSaveable { mutableStateOf(SettingsScreen.Main) }
+    val dialogRegistry = remember { DialogDismissRegistry() }
+
+    val service = App.serviceState.value
+    LaunchedEffect(service) {
+        if (service != null) actions.onSyncLauncherIcon()
+    }
+
+    BackHandler(enabled = screen != SettingsScreen.Main || dialogRegistry.hasOpenDialog) {
         // 返回键优先关闭已打开的弹窗，其次才返回主页
-        if (DialogDismissRegistry.hasOpenDialog) {
-            DialogDismissRegistry.dismissTop()
+        if (dialogRegistry.hasOpenDialog) {
+            dialogRegistry.dismissTop()
         } else {
             screen = SettingsScreen.Main
         }
     }
-    AnimatedContent(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MiuixTheme.colorScheme.surface),
-        targetState = screen,
-        transitionSpec = {
-            if (targetState.ordinal > initialState.ordinal) {
-                (slideInHorizontally { width -> width / 3 } + fadeIn()) togetherWith
-                    (slideOutHorizontally { width -> -width / 4 } + fadeOut())
-            } else {
-                (slideInHorizontally { width -> -width / 3 } + fadeIn()) togetherWith
-                    (slideOutHorizontally { width -> width / 4 } + fadeOut())
-            }
-        },
-        label = "settings-page-transition",
-    ) { current ->
-        // 动画期间退场页面仍处于组合中，需阻断其触摸，避免点到上一个页面的控件
-        val interactive = current == screen
-        Box(
+    CompositionLocalProvider(LocalDialogDismissRegistry provides dialogRegistry) {
+        AnimatedContent(
             modifier = Modifier
                 .fillMaxSize()
-                .then(
-                    if (interactive) {
-                        Modifier
-                    } else {
-                        Modifier.pointerInput(Unit) {
-                            awaitPointerEventScope {
-                                while (true) {
-                                    awaitPointerEvent(PointerEventPass.Initial)
-                                        .changes.forEach { it.consume() }
+                .background(MiuixTheme.colorScheme.surface),
+            targetState = screen,
+            transitionSpec = {
+                if (targetState.ordinal > initialState.ordinal) {
+                    (slideInHorizontally { width -> width / 3 } + fadeIn()) togetherWith
+                        (slideOutHorizontally { width -> -width / 4 } + fadeOut())
+                } else {
+                    (slideInHorizontally { width -> -width / 3 } + fadeIn()) togetherWith
+                        (slideOutHorizontally { width -> width / 4 } + fadeOut())
+                }
+            },
+            label = "settings-page-transition",
+        ) { current ->
+            // 动画期间退场页面仍处于组合中，需阻断其触摸，避免点到上一个页面的控件
+            val interactive = current == screen
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(
+                        if (interactive) {
+                            Modifier
+                        } else {
+                            Modifier.pointerInput(Unit) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        awaitPointerEvent(PointerEventPass.Initial)
+                                            .changes.forEach { it.consume() }
+                                    }
                                 }
                             }
                         }
-                    }
-                ),
-        ) {
-            when (current) {
-                SettingsScreen.Main -> HomeHandleScreen(
-                    onNavigateToCustomAnim = { screen = SettingsScreen.CustomAnim },
-                    onNavigateToAbout = { screen = SettingsScreen.About },
-                    onHideIconChange = actions.onHideIconChange,
-                    onRestartSystemUi = actions.onRestartSystemUi,
-                    onCreateBackupDocument = actions.onCreateBackupDocument,
-                    onPickDocument = actions.onPickDocument,
-                )
+                    ),
+            ) {
+                when (current) {
+                    SettingsScreen.Main -> HomeHandleScreen(
+                        onNavigateToCustomAnim = { screen = SettingsScreen.CustomAnim },
+                        onNavigateToAbout = { screen = SettingsScreen.About },
+                        onHideIconChange = actions.onHideIconChange,
+                        onRestartSystemUi = actions.onRestartSystemUi,
+                        onCreateBackupDocument = actions.onCreateBackupDocument,
+                        onPickDocument = actions.onPickDocument,
+                    )
 
-                SettingsScreen.CustomAnim -> CustomAnimScreen(onBack = { screen = SettingsScreen.Main })
+                    SettingsScreen.CustomAnim -> CustomAnimScreen(onBack = { screen = SettingsScreen.Main })
 
-                SettingsScreen.About -> AboutScreen(onBack = { screen = SettingsScreen.Main })
+                    SettingsScreen.About -> AboutScreen(onBack = { screen = SettingsScreen.Main })
+                }
             }
         }
     }

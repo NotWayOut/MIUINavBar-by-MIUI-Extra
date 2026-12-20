@@ -11,12 +11,16 @@ val localProperties = Properties().apply {
     val file = rootProject.file("local.properties")
     if (file.exists()) file.inputStream().use { load(it) }
 }
-val storeFilePath: String? = localProperties.getProperty("STORE_FILE") ?: System.getenv("STORE_FILE")
-val storePasswordValue: String? =
-    localProperties.getProperty("STORE_PASSWORD") ?: System.getenv("STORE_PASSWORD")
-val keyAliasValue: String? = localProperties.getProperty("KEY_ALIAS") ?: System.getenv("KEY_ALIAS")
+fun signingValue(name: String): String? =
+    localProperties.getProperty(name)?.takeIf { it.isNotBlank() }
+        ?: System.getenv(name)?.takeIf { it.isNotBlank() }
+val storeFilePath: String? = signingValue("STORE_FILE")
+val storePasswordValue: String? = signingValue("STORE_PASSWORD")
+val keyAliasValue: String? = signingValue("KEY_ALIAS")
 val keyPasswordValue: String? =
-    localProperties.getProperty("KEY_PASSWORD") ?: System.getenv("KEY_PWD")
+    signingValue("KEY_PASSWORD") ?: signingValue("KEY_PWD")
+val releaseSigningReady = storeFilePath != null && storePasswordValue != null &&
+    keyAliasValue != null && keyPasswordValue != null
 
 android {
     namespace = "io.github.NotWayOut.MIUINavBar"
@@ -30,22 +34,20 @@ android {
         // 版本号默认值，可通过 -PversionCode=xxx / -PversionName=xxx 或同名环境变量覆盖
         // versionCode 为内部版本号（整数），versionName 为外部展示版本号（字符串）
         versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull()
-            ?: System.getenv("VERSION_CODE")?.toIntOrNull() ?: 20
+            ?: System.getenv("VERSION_CODE")?.toIntOrNull() ?: 104
         versionName = (project.findProperty("versionName") as String?)
-            ?: System.getenv("VERSION_NAME") ?: "2.7.1-V-HyperOS1"
+            ?: System.getenv("VERSION_NAME") ?: "1.0.4"
         val buildTime = System.currentTimeMillis()
         buildConfigField("String", "BUILD_TIME", "\"$buildTime\"")
     }
 
     signingConfigs {
-        if (storeFilePath != null && storePasswordValue != null &&
-            keyAliasValue != null && keyPasswordValue != null
-        ) {
+        if (releaseSigningReady) {
             register("release") {
-                storeFile = file(storeFilePath)
-                storePassword = storePasswordValue
-                keyAlias = keyAliasValue
-                keyPassword = keyPasswordValue
+                storeFile = file(storeFilePath!!)
+                storePassword = storePasswordValue!!
+                keyAlias = keyAliasValue!!
+                keyPassword = keyPasswordValue!!
                 storeType = "pkcs12"
                 enableV1Signing = true
                 enableV2Signing = true
@@ -59,7 +61,7 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles("proguard-rules.pro")
-            signingConfig = if (storeFilePath != null) {
+            signingConfig = if (releaseSigningReady) {
                 signingConfigs["release"]
             } else {
                 signingConfigs["debug"]

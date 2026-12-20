@@ -1,9 +1,13 @@
 package io.github.NotWayOut.MIUINavBar.config
 
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
+import android.os.Handler
+import android.os.Looper
 import io.github.NotWayOut.MIUINavBar.App
 import io.github.NotWayOut.MIUINavBar.MainHook
+import java.util.concurrent.Executors
 
 /** 模块与 SystemUI 进程共享的配置组名 */
 const val PREFS_GROUP = "chen_main_settings"
@@ -54,14 +58,17 @@ data class HomeHandleSettings(
         fun from(prefs: SharedPreferences, state: HomeHandleState): HomeHandleSettings {
             val s = state.suffix
             return HomeHandleSettings(
-                transDegree = prefs.getInt("home_handle_setting_transdegree_$s", 30),
-                scaleX = prefs.getInt("home_handle_setting_scalex_$s", 100) / 100f,
-                scaleY = prefs.getInt("home_handle_setting_scaley_$s", 100) / 100f,
-                offsetX = prefs.getInt("home_handle_setting_offsetx_$s", 0).toFloat(),
-                offsetY = prefs.getInt("home_handle_setting_offsety_$s", 0).toFloat(),
-                alphaAnimDuration = prefs.getInt("home_handle_setting_duration_alpha_$s", 600).toLong(),
-                scaleAnimDuration = prefs.getInt("home_handle_setting_duration_scale_$s", 600).toLong(),
-                xyAnimDuration = prefs.getInt("home_handle_setting_duration_xy_$s", 600).toLong(),
+                transDegree = prefs.getIntOr("home_handle_setting_transdegree_$s", 30).coerceIn(0, 100),
+                scaleX = prefs.getIntOr("home_handle_setting_scalex_$s", 100).coerceIn(0, 200) / 100f,
+                scaleY = prefs.getIntOr("home_handle_setting_scaley_$s", 100).coerceIn(0, 200) / 100f,
+                offsetX = prefs.getIntOr("home_handle_setting_offsetx_$s", 0).coerceIn(-1000, 1000).toFloat(),
+                offsetY = prefs.getIntOr("home_handle_setting_offsety_$s", 0).coerceIn(-15, 50).toFloat(),
+                alphaAnimDuration = prefs.getIntOr("home_handle_setting_duration_alpha_$s", 600)
+                    .coerceIn(0, 3000).toLong(),
+                scaleAnimDuration = prefs.getIntOr("home_handle_setting_duration_scale_$s", 600)
+                    .coerceIn(0, 3000).toLong(),
+                xyAnimDuration = prefs.getIntOr("home_handle_setting_duration_xy_$s", 600)
+                    .coerceIn(0, 3000).toLong(),
             )
         }
     }
@@ -83,8 +90,54 @@ object RemoteConfig {
  *
  * 必须通过 XposedService 的远程首选项写入：libxposed 的远程配置存储于框架数据库中，
  * 被 Hook 进程经 getRemotePreferences 读取的正是该存储；直接写模块私有 shared_prefs
- * 文件不会被 Hook 侧看到。框架未绑定时退化为应用私有文件。
+ * 文件不会被 Hook 侧看到。框架未绑定时返回 null，调用方不得静默回退到私有文件。
  */
-fun localConfig(context: Context): SharedPreferences =
+fun localConfig(@Suppress("UNUSED_PARAMETER") context: Context): SharedPreferences? =
     runCatching { App.mService?.getRemotePreferences(PREFS_GROUP) }.getOrNull()
-        ?: context.getSharedPreferences(PREFS_GROUP, Context.MODE_PRIVATE)
+
+/** 安全读取布尔配置，类型损坏时回退默认值 */
+fun SharedPreferences.getBooleanOr(key: String, default: Boolean): Boolean =
+    runCatching { getBoolean(key, default) }.getOrDefault(default)
+
+/** 安全读取整型配置，类型损坏时回退默认值 */
+fun SharedPreferences.getIntOr(key: String, default: Int): Int =
+    runCatching { getInt(key, default) }.getOrDefault(default)
+
+private val configMainHandler = Handler(Looper.getMainLooper())
+
+private val configIoExecutor = Executors.newSingleThreadExecutor { runnable ->
+    Thread(runnable, "MIUINavBar-Config").apply { isDaemon = true }
+}
+
+/** 通知 SystemUI 配置已变更（仅在写入配置成功后调用） */
+fun sendConfigChangedBroadcast(context: Context) {
+    runCatching {
+        context.applicationContext.sendBroadcast(
+            Intent(ACTION_CONFIG_CHANGED).setPackage("com.android.systemui")
+        )
+    }
+}
+
+/**
+ * 在后台线程同步提交配置，成功后广播通知 SystemUI，并在主线程回调结果。
+ * 先 commit 再广播，避免 SystemUI 收到广播后读到尚未提交的旧配置。
+ */
+fun commitConfigChange(
+    context: Context,
+    prefs: SharedPreferences,
+    onResult: ((Boolean) -> Unit)? = null,
+    change: (SharedPreferences.Editor) -> Unit,
+) {
+    val appContext = context.applicationContext
+    configIoExecutor.execute {
+        val ok = runCatching {
+            val editor = prefs.edit()
+            change(editor)
+            editor.commit()
+        }.getOrDefault(false)
+        if (ok) sendConfigChangedBroadcast(appContext)
+        onResult?.let { callback ->
+            configMainHandler.post { callback(ok) }
+        }
+    }
+}

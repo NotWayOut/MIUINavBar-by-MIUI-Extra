@@ -5,6 +5,7 @@ import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_NO_SPACE
 import io.github.NotWayOut.MIUINavBar.config.RemoteConfig
+import io.github.NotWayOut.MIUINavBar.config.getBooleanOr
 import io.github.NotWayOut.MIUINavBar.hook.HomeHandleHooker
 
 /**
@@ -28,19 +29,19 @@ class MainHook : XposedModule() {
     }
 
     override fun onPackageReady(param: PackageReadyParam) {
-        if (param.packageName != SYSTEM_UI) return
+        if (param.packageName != SYSTEM_UI || !param.isFirstPackage) return
         log(Log.INFO, TAG, "SystemUI is ready, process: ${param.packageName}")
 
-        runCatching {
+        try {
             // 沉浸式手势栏是模块总开关（默认开启）：关闭时不挂载任何 Hook（零开销）
-            if (!RemoteConfig.prefs.getBoolean(KEY_HOME_HANDLE_NO_SPACE, true)) {
+            if (!RemoteConfig.prefs.getBooleanOr(KEY_HOME_HANDLE_NO_SPACE, true)) {
                 log(Log.INFO, TAG, "Immersive gesture bar is disabled")
                 return
             }
             HomeHandleHooker(this, param.classLoader).hook()
             log(Log.INFO, TAG, "HomeHandleHooker hooked")
-        }.onFailure {
-            log(Log.ERROR, TAG, "Failed to hook home handle", it)
+        } catch (e: Exception) {
+            log(Log.ERROR, TAG, "Failed to hook home handle", e)
         }
     }
 }

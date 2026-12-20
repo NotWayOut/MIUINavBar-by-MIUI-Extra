@@ -5,6 +5,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.res.stringResource
 import io.github.NotWayOut.MIUINavBar.R
@@ -14,6 +15,8 @@ import io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_BLUR_EFFECT
 import io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_ANIM_TURBO_MODE
 import io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_FOLLOW_MOVE
 import io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_NO_SPACE
+import io.github.NotWayOut.MIUINavBar.config.commitConfigChange
+import io.github.NotWayOut.MIUINavBar.config.getBooleanOr
 import io.github.NotWayOut.MIUINavBar.utils.BackupUtils
 import top.yukonga.miuix.kmp.basic.Card
 
@@ -29,21 +32,24 @@ fun HomeHandleScreen(
     onCreateBackupDocument: (String) -> Unit,
     onPickDocument: () -> Unit,
 ) {
-    val prefs = rememberSharedPreferences()
+    val storage = rememberSharedPreferences()
+    val prefs = storage.prefs
     val version = PrefsState.version.value
     var immersiveEnabled by remember(prefs, version) {
-        mutableStateOf(prefs.getBoolean(KEY_HOME_HANDLE_NO_SPACE, true))
+        mutableStateOf(prefs.getBooleanOr(KEY_HOME_HANDLE_NO_SPACE, true))
     }
     var masterEnabled by remember(prefs, version) {
-        mutableStateOf(prefs.getBoolean(KEY_HOME_HANDLE_ANIM, false))
+        mutableStateOf(prefs.getBooleanOr(KEY_HOME_HANDLE_ANIM, false))
     }
     var followEnabled by remember(prefs, version) {
-        mutableStateOf(prefs.getBoolean(KEY_HOME_HANDLE_FOLLOW_MOVE, false))
+        mutableStateOf(prefs.getBooleanOr(KEY_HOME_HANDLE_FOLLOW_MOVE, false))
     }
-    var showRestartDialog by remember { mutableStateOf(false) }
-    var showResetDialog by remember { mutableStateOf(false) }
+    var showRestartDialog by rememberSaveable { mutableStateOf(false) }
+    var showResetDialog by rememberSaveable { mutableStateOf(false) }
     val context = androidx.compose.ui.platform.LocalContext.current
     val resetSuccessText = stringResource(R.string.reset_config_success)
+    val configUnavailableText = stringResource(R.string.config_unavailable)
+    val configSaveFailedText = stringResource(R.string.config_save_failed)
 
     SettingsScaffold(
         title = stringResource(R.string.home_handle_header),
@@ -66,11 +72,33 @@ fun HomeHandleScreen(
                 onDismiss = { showResetDialog = false },
                 onConfirm = {
                     showResetDialog = false
-                    BackupUtils.resetToDefaults(prefs)
-                    PrefsState.notifyChanged()
-                    notifySystemUiConfigChanged(context)
-                    onHideIconChange(false)
-                    android.widget.Toast.makeText(context, resetSuccessText, android.widget.Toast.LENGTH_SHORT).show()
+                    if (!storage.writable) {
+                        android.widget.Toast.makeText(
+                            context,
+                            configUnavailableText,
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                    } else {
+                        commitConfigChange(context, prefs, onResult = { ok ->
+                            if (ok) {
+                                PrefsState.notifyChanged()
+                                onHideIconChange(false)
+                                android.widget.Toast.makeText(
+                                    context,
+                                    resetSuccessText,
+                                    android.widget.Toast.LENGTH_SHORT
+                                ).show()
+                            } else {
+                                android.widget.Toast.makeText(
+                                    context,
+                                    configSaveFailedText,
+                                    android.widget.Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }) { editor ->
+                            BackupUtils.resetToDefaults(editor)
+                        }
+                    }
                 },
             )
         },
@@ -122,7 +150,7 @@ fun HomeHandleScreen(
                     enabled = immersiveEnabled && masterEnabled,
                     onCheckedChange = { followEnabled = it },
                 )
-                AnimatedVisibility(visible = followEnabled) {
+                AnimatedVisibility(visible = followEnabled && immersiveEnabled && masterEnabled) {
                     SwitchRow(
                         key = KEY_HOME_HANDLE_ANIM_TURBO_MODE,
                         title = stringResource(R.string.chen_home_handle_anim_turbo_mode_title),

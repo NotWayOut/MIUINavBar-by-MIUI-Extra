@@ -17,6 +17,9 @@ class App : Application(), XposedServiceHelper.OnServiceListener {
         var mService: XposedService? = null
             private set
 
+        private val serviceLock = Any()
+        private val activeServices = LinkedHashSet<XposedService>()
+
         private val mainHandler = Handler(Looper.getMainLooper())
 
         private fun runOnMain(block: () -> Unit) {
@@ -34,14 +37,26 @@ class App : Application(), XposedServiceHelper.OnServiceListener {
     }
 
     override fun onServiceBind(service: XposedService) {
-        mService = service
-        runOnMain { serviceState.value = service }
+        val active: XposedService
+        synchronized(serviceLock) {
+            // 最近绑定的服务优先；去重后放回队尾，保持回退顺序
+            activeServices.remove(service)
+            activeServices.add(service)
+            mService = service
+            active = service
+        }
+        runOnMain { serviceState.value = active }
     }
 
     override fun onServiceDied(service: XposedService) {
-        // 仅清理当前绑定实例，避免旧服务的延迟回调清掉新服务
-        if (mService !== service) return
-        mService = null
-        runOnMain { serviceState.value = null }
+        val active: XposedService?
+        synchronized(serviceLock) {
+            activeServices.remove(service)
+            if (mService === service) {
+                mService = activeServices.lastOrNull()
+            }
+            active = mService
+        }
+        runOnMain { serviceState.value = active }
     }
 }

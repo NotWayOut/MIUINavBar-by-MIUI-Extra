@@ -4,8 +4,6 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.net.Uri
 import android.provider.OpenableColumns
-import android.widget.Toast
-import io.github.NotWayOut.MIUINavBar.R
 import io.github.NotWayOut.MIUINavBar.config.HomeHandleState
 import io.github.NotWayOut.MIUINavBar.config.KEY_HIDE_LAUNCHER_ICON
 import io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_ANIM
@@ -17,7 +15,9 @@ import io.github.NotWayOut.MIUINavBar.config.KEY_HOME_HANDLE_NO_SPACE
 import io.github.NotWayOut.MIUINavBar.config.PREFS_GROUP
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.FileOutputStream
+import java.io.InputStream
 
 /**
  * 配置备份与恢复。
@@ -89,16 +89,25 @@ object BackupUtils {
         else -> 0
     }
 
-    /** 将所有已迁移配置写回出厂默认值（沉浸开、其余关、自定义状态 30/100/100/0/0/600） */
-    fun resetToDefaults(prefs: SharedPreferences) {
-        val editor = prefs.edit()
+    /** 恢复解析结果；成功结果携带待提交的配置值，提交由配置串行队列完成。 */
+    sealed class RestoreResult {
+        data class Success(val values: Map<String, Any>) : RestoreResult()
+        data object InvalidFile : RestoreResult()
+        data object Empty : RestoreResult()
+        data object Failed : RestoreResult()
+    }
+
+    /** 备份文件大小上限（1 MB），避免读取异常大的文件导致内存问题 */
+    private const val MAX_BACKUP_BYTES = 1_000_000
+
+    /** 将所有已迁移配置写入编辑器（由调用方在后台线程同步 commit） */
+    fun resetToDefaults(editor: SharedPreferences.Editor) {
         for ((key, value) in booleanDefaults) {
             editor.putBoolean(key, value)
         }
         for (key in intKeys) {
             editor.putInt(key, intDefault(key))
         }
-        editor.apply()
     }
 
     fun backupFileName(): String = "MIUINavBar_configs_${System.currentTimeMillis()}.json"
@@ -120,22 +129,30 @@ object BackupUtils {
             }
         }.getOrNull()
 
-    /** @return true 表示备份成功 */
+    /** @return true 表示备份成功（无 Toast，由调用方在合适线程提示） */
     fun handleCreateDocument(context: Context, prefs: SharedPreferences, uri: Uri): Boolean {
         return runCatching {
             val content = JSONObject()
             // 一次性快照，避免循环中重复读取远程配置
             val all = prefs.all
+            var exported = 0
             for (key in backupKeys) {
                 if (!prefs.contains(key)) continue
-                when (val value = all[key]) {
-                    is Boolean -> content.put(key, value)
-                    is Int -> content.put(key, value)
-                    is Long -> content.put(key, value)
-                    is Float -> content.put(key, value)
-                    is String -> content.put(key, value)
-                    is Set<*> -> content.put(key, JSONArray(value.toList()))
+                val written = when (val value = all[key]) {
+                    is Boolean -> { content.put(key, value); true }
+                    is Int -> { content.put(key, value); true }
+                    is Long -> { content.put(key, value); true }
+                    is Float -> { content.put(key, value); true }
+                    is String -> { content.put(key, value); true }
+                    is Set<*> -> { content.put(key, JSONArray(value.toList())); true }
+                    else -> false
                 }
+                if (written) exported++
+            }
+            // 新安装且尚未写入过配置时也导出一份可恢复的默认配置。
+            if (exported == 0) {
+                for ((key, value) in booleanDefaults) content.put(key, value)
+                for (key in intKeys) content.put(key, intDefault(key))
             }
             val rootArray = JSONArray().put(JSONObject().put("name", PREFS_GROUP).put("content", content))
             val pfd = context.contentResolver.openFileDescriptor(uri, "w")
@@ -145,12 +162,8 @@ object BackupUtils {
                     out.write(rootArray.toString().toByteArray(Charsets.UTF_8))
                 }
             }
-            Toast.makeText(context, R.string.backup_success, Toast.LENGTH_SHORT).show()
             true
-        }.getOrElse {
-            Toast.makeText(context, R.string.backup_failed, Toast.LENGTH_LONG).show()
-            false
-        }
+        }.getOrDefault(false)
     }
 
     /**
@@ -196,42 +209,66 @@ object BackupUtils {
         return result
     }
 
-    /** @return true 表示恢复成功 */
-    fun handleReadDocument(context: Context, prefs: SharedPreferences, uri: Uri): Boolean {
-        // 按文件后缀过滤，只接受 .json 配置文件
-        val displayName = getDisplayName(context, uri)
-        if (displayName != null && !displayName.endsWith(BACKUP_FILE_SUFFIX, ignoreCase = true)) {
-            Toast.makeText(context, R.string.restore_invalid_file, Toast.LENGTH_LONG).show()
-            return false
+    internal fun readLimitedText(input: InputStream, maxBytes: Int): String {
+        val buffer = ByteArrayOutputStream()
+        val chunk = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val read = input.read(chunk)
+            if (read < 0) break
+            total += read
+            if (total > maxBytes) throw IllegalStateException("backup file too large")
+            buffer.write(chunk, 0, read)
+        }
+        return buffer.toString("UTF-8")
+    }
+
+    private fun isBackupFileName(name: String?): Boolean =
+        !name.isNullOrEmpty() && name.endsWith(BACKUP_FILE_SUFFIX, ignoreCase = true)
+
+    /** 读取并解析备份，不写入首选项。 */
+    fun readBackupDocument(context: Context, uri: Uri): RestoreResult {
+        // 按文件后缀过滤；displayName 缺失时退回 URI 路径末段，仍无法确认则拒绝
+        val displayName = (getDisplayName(context, uri)
+            ?: uri.lastPathSegment?.substringAfterLast('/'))?.trim()
+        if (!isBackupFileName(displayName)) {
+            return RestoreResult.InvalidFile
         }
 
-        return runCatching {
-            val raw = context.contentResolver.openInputStream(uri)
-                ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                ?: throw IllegalStateException("openInputStream returned null")
+        return try {
+            val raw = context.contentResolver.openInputStream(uri)?.use { input ->
+                readLimitedText(input, MAX_BACKUP_BYTES)
+            } ?: throw IllegalStateException("openInputStream returned null")
+            parseBackupValues(raw)
+        } catch (_: Exception) {
+            RestoreResult.Failed
+        }
+    }
+
+    internal fun parseBackupValues(raw: String): RestoreResult {
+        return try {
             // 去除 UTF-8 BOM
             val jsonArray = JSONArray(raw.removePrefix("\uFEFF"))
-            var restored = 0
-            val editor = prefs.edit()
+            val values = mutableMapOf<String, Any>()
             for (i in 0 until jsonArray.length()) {
                 val jsonObj = jsonArray.getJSONObject(i)
                 if (jsonObj.optString("name") != PREFS_GROUP) continue
                 val content = jsonObj.optJSONObject("content") ?: continue
-                for ((key, value) in filterRecognizedKeys(content)) {
-                    when (value) {
-                        is Boolean -> editor.putBoolean(key, value)
-                        is Int -> editor.putInt(key, value)
-                    }
-                    restored++
-                }
+                values.putAll(filterRecognizedKeys(content))
             }
-            editor.apply()
-            if (restored == 0) throw IllegalStateException("no recognizable key found")
-            Toast.makeText(context, R.string.restore_success, Toast.LENGTH_SHORT).show()
-            true
-        }.getOrElse {
-            Toast.makeText(context, R.string.restore_failed, Toast.LENGTH_LONG).show()
-            false
+            if (values.isEmpty()) RestoreResult.Empty else RestoreResult.Success(values)
+        } catch (_: Exception) {
+            RestoreResult.Failed
+        }
+    }
+
+    /** 将已解析的恢复值写入编辑器；调用方负责在配置串行队列中 commit。 */
+    fun applyRestoredValues(editor: SharedPreferences.Editor, values: Map<String, Any>) {
+        for ((key, value) in values) {
+            when (value) {
+                is Boolean -> editor.putBoolean(key, value)
+                is Int -> editor.putInt(key, value)
+            }
         }
     }
 }

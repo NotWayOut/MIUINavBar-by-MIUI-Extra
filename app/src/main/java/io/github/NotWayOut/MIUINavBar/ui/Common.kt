@@ -1,7 +1,6 @@
 package io.github.NotWayOut.MIUINavBar.ui
 
 import android.content.Context
-import android.content.Intent
 import android.content.SharedPreferences
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -30,6 +29,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -46,12 +46,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import io.github.NotWayOut.MIUINavBar.App
 import io.github.NotWayOut.MIUINavBar.BuildConfig
 import io.github.NotWayOut.MIUINavBar.R
-import io.github.NotWayOut.MIUINavBar.config.ACTION_CONFIG_CHANGED
 import io.github.NotWayOut.MIUINavBar.config.PREFS_GROUP
+import io.github.NotWayOut.MIUINavBar.config.commitConfigChange
+import io.github.NotWayOut.MIUINavBar.config.getBooleanOr
+import io.github.NotWayOut.MIUINavBar.config.getIntOr
+import io.github.NotWayOut.MIUINavBar.config.sendConfigChangedBroadcast
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
@@ -69,6 +74,7 @@ import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Back
 import top.yukonga.miuix.kmp.icon.extended.Close
+import top.yukonga.miuix.kmp.icon.extended.Info
 import top.yukonga.miuix.kmp.icon.extended.Lock
 import top.yukonga.miuix.kmp.overlay.OverlayDialog
 import top.yukonga.miuix.kmp.preference.ArrowPreference
@@ -76,30 +82,42 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.PressFeedbackType
 import kotlin.math.roundToInt
+import java.util.concurrent.TimeUnit
 
 /**
  * 界面使用的配置存储。
  *
- * 与 localConfig 一致：框架已绑定时使用 XposedService 远程首选项（Hook 侧可见），
- * 否则退化为应用私有文件；服务绑定状态变化时自动重新解析。
- *
- * 同时监听配置变化并自增 [PrefsState] 版本号，使恢复备份等外部写入后界面自动刷新。
+ * 框架已绑定时使用 XposedService 远程首选项（Hook 侧可见），可读写；
+ * 未绑定时仅以私有文件作为只读展示兜底，[ConfigStorage.writable] 为 false，
+ * 界面不会静默写入私有配置导致与 Hook 侧脱节。
  */
+data class ConfigStorage(
+    val prefs: SharedPreferences,
+    val writable: Boolean,
+)
+
 @Composable
-fun rememberSharedPreferences(): SharedPreferences {
+fun rememberSharedPreferences(): ConfigStorage {
     val context = LocalContext.current
     val service = App.serviceState.value
-    val prefs = remember(context, service) {
-        service?.let { runCatching { it.getRemotePreferences(PREFS_GROUP) }.getOrNull() }
-            ?: context.getSharedPreferences(PREFS_GROUP, Context.MODE_PRIVATE)
+    val storage = remember(context, service) {
+        val remote = service?.let { runCatching { it.getRemotePreferences(PREFS_GROUP) }.getOrNull() }
+        if (remote != null) {
+            ConfigStorage(remote, writable = true)
+        } else {
+            ConfigStorage(
+                context.getSharedPreferences(PREFS_GROUP, Context.MODE_PRIVATE),
+                writable = false,
+            )
+        }
     }
     // 同一 SharedPreferences 实例只注册一次监听，避免每个行组件重复注册导致
     // 一次写入触发 N 次回调 / N 次 version 自增
-    DisposableEffect(prefs) {
-        PrefsState.observe(prefs)
+    DisposableEffect(storage.prefs) {
+        PrefsState.observe(storage.prefs)
         onDispose { }
     }
-    return prefs
+    return storage
 }
 
 /** 配置状态：版本号在配置变化时自增，供依赖配置的界面刷新 */
@@ -135,15 +153,12 @@ object PrefsState {
 
 /** 通知 SystemUI 配置已变更，触发小白条配置热刷新（仅在写入配置时调用） */
 fun notifySystemUiConfigChanged(context: Context) {
-    runCatching {
-        context.sendBroadcast(
-            Intent(ACTION_CONFIG_CHANGED).setPackage("com.android.systemui")
-        )
-    }
+    sendConfigChangedBroadcast(context)
 }
 
-/** 记录当前打开的弹窗，使返回键优先关闭弹窗而非返回上一页 */
-object DialogDismissRegistry {
+/** 记录当前打开的弹窗，使返回键优先关闭弹窗而非返回上一页（按界面实例隔离） */
+class DialogDismissRegistry {
+    private val lock = Any()
     private val dismissers = mutableListOf<() -> Unit>()
     var openCount by mutableIntStateOf(0)
         private set
@@ -151,25 +166,36 @@ object DialogDismissRegistry {
     val hasOpenDialog: Boolean get() = openCount > 0
 
     fun register(dismiss: () -> Unit): () -> Unit {
-        dismissers.add(dismiss)
-        openCount = dismissers.size
+        val size = synchronized(lock) {
+            dismissers.add(dismiss)
+            dismissers.size
+        }
+        openCount = size
         return {
-            dismissers.remove(dismiss)
-            openCount = dismissers.size
+            val remaining = synchronized(lock) {
+                dismissers.remove(dismiss)
+                dismissers.size
+            }
+            openCount = remaining
         }
     }
 
     fun dismissTop() {
-        dismissers.lastOrNull()?.invoke()
+        val callback = synchronized(lock) { dismissers.lastOrNull() }
+        callback?.invoke()
     }
 }
+
+/** 当前界面实例的弹窗返回键注册表 */
+val LocalDialogDismissRegistry = staticCompositionLocalOf<DialogDismissRegistry?> { null }
 
 /** 弹窗打开期间注册返回键关闭回调 */
 @Composable
 fun RegisterDialogDismiss(show: Boolean, onDismiss: () -> Unit) {
     if (show) {
-        DisposableEffect(show) {
-            val unregister = DialogDismissRegistry.register(onDismiss)
+        val registry = LocalDialogDismissRegistry.current
+        DisposableEffect(show, registry) {
+            val unregister = registry?.register(onDismiss) ?: {}
             onDispose { unregister() }
         }
     }
@@ -185,25 +211,60 @@ fun SwitchRow(
     defaultValue: Boolean = false,
     onCheckedChange: ((Boolean) -> Unit)? = null,
 ) {
-    val prefs = rememberSharedPreferences()
+    val storage = rememberSharedPreferences()
+    val prefs = storage.prefs
     val context = LocalContext.current
     val version = PrefsState.version.value
     var checked by remember(prefs, key, version) {
-        mutableStateOf(prefs.getBoolean(key, defaultValue))
+        mutableStateOf(prefs.getBooleanOr(key, defaultValue))
     }
+    var writeSeq by remember(prefs, key) { mutableIntStateOf(0) }
     SwitchPreference(
         title = title,
         summary = summary,
         checked = checked,
-        onCheckedChange = {
-            checked = it
-            prefs.edit().putBoolean(key, it).apply()
-            notifySystemUiConfigChanged(context)
-            onCheckedChange?.invoke(it)
+        onCheckedChange = { newValue ->
+            if (!storage.writable) {
+                android.widget.Toast.makeText(
+                    context,
+                    R.string.config_unavailable,
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
+            } else {
+                val seq = ++writeSeq
+                checked = newValue
+                commitConfigChange(context, prefs, onResult = { ok ->
+                    if (seq == writeSeq) {
+                        if (ok) {
+                            checked = newValue
+                            PrefsState.notifyChanged()
+                            onCheckedChange?.invoke(newValue)
+                        } else {
+                            checked = prefs.getBooleanOr(key, defaultValue)
+                            android.widget.Toast.makeText(
+                                context,
+                                R.string.config_save_failed,
+                                android.widget.Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }) { editor ->
+                    editor.putBoolean(key, newValue)
+                }
+            }
         },
         enabled = enabled,
     )
 }
+
+/** 精确输入弹窗请求，由页面级 overlay 持有，避免随 LazyColumn item 回收被销毁 */
+data class SliderInputRequest(
+    val key: String,
+    val title: String,
+    val initialValue: String,
+    val min: Int,
+    val max: Int,
+) : java.io.Serializable
 
 /** 绑定整型配置的滑块行，标题下方显示当前值与单位，点按可精确输入 */
 @Composable
@@ -214,19 +275,42 @@ fun SliderRow(
     min: Int,
     max: Int,
     unit: String,
+    onRequestInput: (SliderInputRequest) -> Unit,
 ) {
-    val prefs = rememberSharedPreferences()
+    val storage = rememberSharedPreferences()
+    val prefs = storage.prefs
     val context = LocalContext.current
     val version = PrefsState.version.value
-    var value by remember(prefs, key, version) {
-        mutableIntStateOf(prefs.getInt(key, defaultValue))
+    var committed by remember(prefs, key, version) {
+        mutableIntStateOf(prefs.getIntOr(key, defaultValue).coerceIn(min, max))
     }
-    var showDialog by remember { mutableStateOf(false) }
+    var value by remember(prefs, key, version) {
+        mutableIntStateOf(prefs.getIntOr(key, defaultValue).coerceIn(min, max))
+    }
+    var writeSeq by remember(prefs, key) { mutableIntStateOf(0) }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = true) { showDialog = true }
+            .clickable(enabled = true) {
+                if (!storage.writable) {
+                    android.widget.Toast.makeText(
+                        context,
+                        R.string.config_unavailable,
+                        android.widget.Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    onRequestInput(
+                        SliderInputRequest(
+                            key = key,
+                            title = title,
+                            initialValue = value.toString(),
+                            min = min,
+                            max = max,
+                        )
+                    )
+                }
+            }
             .padding(horizontal = 16.dp, vertical = 10.dp),
     ) {
         Row(
@@ -246,33 +330,42 @@ fun SliderRow(
         }
         Slider(
             value = value.toFloat(),
-            onValueChange = { value = it.roundToInt() },
+            onValueChange = { value = it.roundToInt().coerceIn(min, max) },
             onValueChangeFinished = {
-                prefs.edit().putInt(key, value).apply()
-                notifySystemUiConfigChanged(context)
+                val newValue = value.coerceIn(min, max)
+                if (newValue == committed) return@Slider
+                if (!storage.writable) {
+                    value = committed
+                    android.widget.Toast.makeText(
+                        context,
+                        R.string.config_unavailable,
+                        android.widget.Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    val seq = ++writeSeq
+                    commitConfigChange(context, prefs, onResult = { ok ->
+                        if (seq == writeSeq) {
+                            if (ok) {
+                                committed = newValue
+                                PrefsState.notifyChanged()
+                            } else {
+                                if (value == newValue) value = committed
+                                android.widget.Toast.makeText(
+                                    context,
+                                    R.string.config_save_failed,
+                                    android.widget.Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    }) { editor ->
+                        editor.putInt(key, newValue)
+                    }
+                }
             },
             modifier = Modifier.padding(top = 4.dp),
             valueRange = min.toFloat()..max.toFloat(),
         )
     }
-
-    InputDialog(
-        title = title,
-        initialValue = value.toString(),
-        show = showDialog,
-        onDismiss = { showDialog = false },
-        onConfirm = { text ->
-            val input = text.toIntOrNull()
-            if (input != null && input in min..max) {
-                value = input
-                prefs.edit().putInt(key, input).apply()
-                notifySystemUiConfigChanged(context)
-                showDialog = false
-            } else {
-                android.widget.Toast.makeText(context, R.string.input_value_invalid, android.widget.Toast.LENGTH_SHORT).show()
-            }
-        },
-    )
 }
 
 /** 箭头跳转行 */
@@ -310,8 +403,8 @@ fun InputDialog(
         }
         // 弹层窗口拿到焦点后再请求输入框焦点，避免首次拉起失败
         delay(120)
-        focusRequester.requestFocus()
-        keyboard?.show()
+        runCatching { focusRequester.requestFocus() }
+        runCatching { keyboard?.show() }
     }
     OverlayDialog(
         title = title,
@@ -398,9 +491,11 @@ private const val REQUIRED_API = 101
 /** 框架名称未知时的回退值 */
 private const val DEFAULT_FRAMEWORK_NAME = "LSPosed"
 
-private enum class FrameworkStatus { Ok, Unsupported, Inactive, NoRoot }
+private enum class FrameworkStatus { Checking, Ok, Unsupported, Inactive, NoRoot }
 
 private data class StatusColors(val background: Color, val accent: Color)
+
+private val rootCheckMutex = Mutex()
 
 /* * 主页顶部框架状态卡片：展示模块激活状态、框架 API 版本与 Root 权限  */
 @Composable
@@ -415,14 +510,18 @@ fun FrameworkStatusCard() {
 
     // 仅在模块已激活且框架版本满足要求时检测 Root，避免无谓的授权弹窗
     LaunchedEffect(service, apiVersion, refreshTick) {
+        rootGranted = null
         if (service != null && apiVersion != null && apiVersion >= REQUIRED_API) {
-            rootGranted = withContext(Dispatchers.IO) { checkRoot() }
+            rootGranted = withContext(Dispatchers.IO) {
+                rootCheckMutex.withLock { checkRoot() }
+            }
         }
     }
 
     val status = when {
         service == null -> FrameworkStatus.Inactive
         apiVersion == null || apiVersion < REQUIRED_API -> FrameworkStatus.Unsupported
+        rootGranted == null -> FrameworkStatus.Checking
         rootGranted == false -> FrameworkStatus.NoRoot
         else -> FrameworkStatus.Ok
     }
@@ -456,6 +555,7 @@ fun FrameworkStatusCard() {
                             R.drawable.ic_error_outline
                         )
 
+                        FrameworkStatus.Checking -> MiuixIcons.Info
                         else -> MiuixIcons.Close
                     },
                     contentDescription = null,
@@ -472,6 +572,7 @@ fun FrameworkStatusCard() {
                     text = stringResource(
                         when (status) {
                             FrameworkStatus.Ok -> R.string.framework_ok
+                            FrameworkStatus.Checking -> R.string.framework_checking
                             FrameworkStatus.Unsupported -> R.string.framework_unsupported
                             FrameworkStatus.Inactive -> R.string.framework_inactive
                             FrameworkStatus.NoRoot -> R.string.framework_no_root
@@ -492,6 +593,7 @@ fun FrameworkStatusCard() {
                     text = stringResource(
                         when (status) {
                             FrameworkStatus.Ok -> R.string.framework_ok_tips
+                            FrameworkStatus.Checking -> R.string.framework_checking_tips
                             FrameworkStatus.Unsupported -> R.string.framework_unsupported_tips
                             FrameworkStatus.Inactive -> R.string.framework_inactive_tips
                             FrameworkStatus.NoRoot -> R.string.framework_no_root_tips
@@ -508,12 +610,25 @@ fun FrameworkStatusCard() {
     }
 }
 
-/** 通过 su 检测 Root 权限（在 IO 线程执行） */
+/** 通过 su 检测 Root 权限（在 IO 线程执行，带超时与进程回收） */
 private fun checkRoot(): Boolean = runCatching {
     val process = ProcessBuilder("su", "-c", "id").redirectErrorStream(true).start()
-    val output = process.inputStream.bufferedReader().use { it.readText() }
-    process.waitFor()
-    process.exitValue() == 0 && output.contains("uid=0")
+    try {
+        val finished = process.waitFor(3, TimeUnit.SECONDS)
+        if (!finished) {
+            process.destroyForcibly()
+            runCatching { process.waitFor(1, TimeUnit.SECONDS) }
+            return@runCatching false
+        }
+        val output = runCatching {
+            process.inputStream.bufferedReader().use { it.readText() }
+        }.getOrDefault("")
+        process.exitValue() == 0 && output.contains("uid=0")
+    } finally {
+        runCatching { process.inputStream.close() }
+        runCatching { process.errorStream.close() }
+        if (process.isAlive) process.destroyForcibly()
+    }
 }.getOrDefault(false)
 
 @Composable
@@ -523,6 +638,11 @@ private fun statusColors(status: FrameworkStatus): StatusColors {
         FrameworkStatus.Ok -> StatusColors(
             background = if (isDark) Color(0xFF1A3825) else Color(0xFFDFFAE4),
             accent = Color(0xFF36D167),
+        )
+
+        FrameworkStatus.Checking -> StatusColors(
+            background = if (isDark) Color(0xFF2B2B33) else Color(0xFFF0F0F4),
+            accent = Color(0xFF8A8A8A),
         )
 
         FrameworkStatus.NoRoot -> StatusColors(

@@ -15,6 +15,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
 
 class BackupUtilsTest {
 
@@ -116,6 +117,42 @@ class BackupUtilsTest {
                 "home_handle_setting_transdegree_normal" to 42,
             ),
             restored,
+        )
+    }
+
+    @Test
+    fun parseBackupValuesReturnsRecognizedValues() {
+        val raw = JSONArray().put(
+            JSONObject()
+                .put("name", PREFS_GROUP)
+                .put("content", JSONObject().put(KEY_HOME_HANDLE_ANIM, true))
+        ).toString()
+
+        val result = BackupUtils.parseBackupValues(raw)
+
+        assertTrue(result is BackupUtils.RestoreResult.Success)
+        assertEquals(
+            true,
+            (result as BackupUtils.RestoreResult.Success).values[KEY_HOME_HANDLE_ANIM]
+        )
+    }
+
+    @Test
+    fun parseBackupValuesReportsEmptyBackup() {
+        val result = BackupUtils.parseBackupValues(
+            JSONArray().put(
+                JSONObject().put("name", PREFS_GROUP).put("content", JSONObject())
+            ).toString()
+        )
+
+        assertTrue(result is BackupUtils.RestoreResult.Empty)
+    }
+
+    @Test(expected = IllegalStateException::class)
+    fun readLimitedTextRejectsOversizedInput() {
+        BackupUtils.readLimitedText(
+            ByteArrayInputStream("123456".toByteArray()),
+            maxBytes = 5,
         )
     }
 }
